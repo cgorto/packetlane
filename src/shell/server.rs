@@ -108,7 +108,12 @@ impl Server {
         }
         // Create the store if it is not there, so readers can open it.
         drop(Store::open(&options.db)?);
-        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, options.port))?;
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, options.port)).map_err(|e| {
+            format!(
+                "Could not listen on port {}: {e}; try --port 0",
+                options.port
+            )
+        })?;
         let port = listener.local_addr()?.port();
         Ok(Server {
             listener,
@@ -243,20 +248,22 @@ fn execute(shared: &Shared, command: Command) -> Result<Response> {
                 &store.query(&sql::run_row(run), 1)?,
                 &store.query(&sql::run_lanes(run), 100_000)?,
                 &store.query(&sql::run_files(run), 100_000)?,
-                &store.query(&sql::run_findings(run), 10_000)?,
+                &store.run_findings(run, 10_000)?,
                 &series,
             )
         }
         Command::Density { window, buckets } => {
             let store = reader()?;
             let w = &window;
+            // Packets from their segment files; text log entries from the
+            // store, from its pre-counted buckets where they fit.
+            let mut tables = vec![store.packet_density(w.run, w.clock, w.from, w.to, buckets)?];
             let meta = store.query(&sql::coarse_meta(w.run, w.clock), 1)?;
             let coarse = meta
                 .rows
                 .first()
                 .and_then(|r| Some((r[0].int()?, r[1].int()?)));
-            let mut tables = Vec::new();
-            for q in sql::density(w.run, w.clock, w.from, w.to, buckets, coarse) {
+            for q in sql::log_density_stored(w.run, w.clock, w.from, w.to, buckets, coarse) {
                 tables.push(store.query(&q, 2_000_000)?);
             }
             let tables: Vec<&sql::Table> = tables.iter().collect();
@@ -266,10 +273,8 @@ fn execute(shared: &Shared, command: Command) -> Result<Response> {
             let store = reader()?;
             let w = &window;
             let limit_rows = usize::try_from(limit).unwrap_or(1);
-            let packets = store.query(
-                &sql::packet_items(w.run, w.clock, w.from, w.to, limit + 1),
-                limit_rows,
-            )?;
+            // Packets from their segment files, log entries from the store.
+            let packets = store.packet_items(w.run, w.clock, w.from, w.to, limit_rows)?;
             let logs = match sql::log_items(w.run, w.clock, w.from, w.to, limit + 1) {
                 Some(q) => Some(store.query(&q, limit_rows)?),
                 None => None,
@@ -285,31 +290,16 @@ fn execute(shared: &Shared, command: Command) -> Result<Response> {
             let w = &window;
             let store = reader()?;
             let key = field.as_ref().map(|(p, f)| (p.as_str(), f.as_str()));
-            // A lane with many packets has its series kept in buckets.
-            let kept = !store
-                .query(&sql::has_coarse_series(lane, w.clock, key), 1)?
-                .rows
-                .is_empty();
-            let stored = if kept {
-                store
-                    .query(&sql::coarse_meta(w.run, w.clock), 1)?
-                    .rows
-                    .first()
-                    .and_then(|r| Some((r[0].int()?, r[1].int()?)))
-            } else {
-                None
-            };
-            let mut parts = Vec::new();
-            for q in sql::series(w.run, w.clock, lane, key, w.from, w.to, buckets, stored) {
-                parts.push(store.query(&q, 4001)?);
-            }
-            let parts: Vec<&sql::Table> = parts.iter().collect();
-            let table = sql::merge_series(&parts);
+            // From the segment files, from their stored buckets where they
+            // were kept and the view is wide enough.
+            let table = store.series(w.run, w.clock, lane, key, w.from, w.to, buckets)?;
             render_series(w, bucket_width(w.from, w.to, buckets), &table)
         }
         Command::Packet { id } => {
             let store = reader()?;
-            let detail = store.query(&sql::packet_detail(id), 1)?;
+            // The packet's record from its segment file, its file and
+            // source from the store.
+            let detail = store.packet_detail(id)?;
             match packet_location(&detail) {
                 None => render_packet(&detail, Err("Packet not found"), ""),
                 Some((path, offset, length, sum, run)) => {

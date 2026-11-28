@@ -5,7 +5,10 @@
 use serde::Serialize;
 use serde::ser::Serializer;
 
-pub const SCHEMA_VERSION: i64 = 3;
+/// Layout 8: segments of format version 6, whose sections do not depend on
+/// the ids the store gives lanes until the segment is finished; a store of
+/// an earlier layout is refused.
+pub const SCHEMA_VERSION: i64 = 8;
 
 pub const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS runs (
@@ -13,6 +16,11 @@ CREATE TABLE IF NOT EXISTS runs (
   root TEXT NOT NULL UNIQUE,
   config TEXT NOT NULL DEFAULT '',
   ingested_ns INTEGER NOT NULL DEFAULT 0
+);
+-- Runs whose end-of-ingest step (lane totals, the comparison of sources)
+-- is owed: a file of theirs changed and that step has not committed since.
+CREATE TABLE IF NOT EXISTS unfinished (
+  run_id INTEGER PRIMARY KEY REFERENCES runs(id)
 );
 CREATE TABLE IF NOT EXISTS files (
   id INTEGER PRIMARY KEY,
@@ -49,25 +57,9 @@ CREATE TABLE IF NOT EXISTS lanes (
   order_max INTEGER,
   UNIQUE (run_id, source, kind, apid, ptype, file_id)
 );
-CREATE TABLE IF NOT EXISTS packets (
-  id INTEGER PRIMARY KEY,
-  file_id INTEGER NOT NULL REFERENCES files(id),
-  lane_id INTEGER NOT NULL REFERENCES lanes(id),
-  idx INTEGER NOT NULL,
-  offset INTEGER NOT NULL,
-  length INTEGER NOT NULL,
-  receive_ns INTEGER,
-  packet_ns INTEGER,
-  apid INTEGER,
-  ptype INTEGER,
-  seq INTEGER,
-  sum INTEGER NOT NULL,
-  label TEXT
-);
-CREATE INDEX IF NOT EXISTS packets_receive ON packets (receive_ns, lane_id);
-CREATE INDEX IF NOT EXISTS packets_packet ON packets (packet_ns, lane_id);
-CREATE INDEX IF NOT EXISTS packets_lane_receive ON packets (lane_id, receive_ns, packet_ns);
-CREATE INDEX IF NOT EXISTS packets_lane_packet ON packets (lane_id, packet_ns, receive_ns);
+-- The tables `packets` and `field_values` are not in the file: they are
+-- served from the segment files, on every connection the store opens (see
+-- shell::vtab).
 CREATE TABLE IF NOT EXISTS logs (
   id INTEGER PRIMARY KEY,
   file_id INTEGER NOT NULL REFERENCES files(id),
@@ -94,17 +86,6 @@ CREATE TABLE IF NOT EXISTS coarse (
   count INTEGER NOT NULL,
   PRIMARY KEY (lane_id, clock, bucket)
 ) WITHOUT ROWID;
-CREATE TABLE IF NOT EXISTS coarse_series (
-  lane_id INTEGER NOT NULL,
-  clock INTEGER NOT NULL,
-  packet TEXT NOT NULL,
-  field TEXT NOT NULL,
-  bucket INTEGER NOT NULL,
-  lo REAL NOT NULL,
-  hi REAL NOT NULL,
-  count INTEGER NOT NULL,
-  PRIMARY KEY (lane_id, clock, packet, field, bucket)
-) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS coarse_meta (
   run_id INTEGER NOT NULL,
   clock INTEGER NOT NULL,
@@ -112,16 +93,6 @@ CREATE TABLE IF NOT EXISTS coarse_meta (
   width INTEGER NOT NULL,
   PRIMARY KEY (run_id, clock)
 ) WITHOUT ROWID;
-CREATE TABLE IF NOT EXISTS field_values (
-  packet_id INTEGER NOT NULL REFERENCES packets(id),
-  file_id INTEGER NOT NULL REFERENCES files(id),
-  packet TEXT NOT NULL,
-  field TEXT NOT NULL,
-  num REAL,
-  text TEXT
-);
-CREATE INDEX IF NOT EXISTS field_values_field ON field_values (field, num);
-CREATE INDEX IF NOT EXISTS field_values_packet ON field_values (packet_id);
 CREATE TABLE IF NOT EXISTS file_series (
   file_id INTEGER NOT NULL REFERENCES files(id),
   lane_id INTEGER NOT NULL REFERENCES lanes(id),
@@ -130,30 +101,40 @@ CREATE TABLE IF NOT EXISTS file_series (
   count INTEGER NOT NULL,
   PRIMARY KEY (file_id, lane_id, packet, field)
 ) WITHOUT ROWID;
-DROP VIEW IF EXISTS value_view;
-CREATE VIEW value_view AS
-  SELECT v.packet_id AS id, r.root AS run, l.source, f.rel AS file, p.apid, v.packet, v.field,
-         v.num AS value, v.text,
-         strftime('%Y-%m-%dT%H:%M:%f', p.receive_ns / 1000000000.0, 'unixepoch') AS receive_time,
-         strftime('%Y-%m-%dT%H:%M:%f', p.packet_ns / 1000000000.0, 'unixepoch') AS packet_time,
-         p.idx, p.receive_ns, p.packet_ns
-  FROM field_values v
-  JOIN packets p ON p.id = v.packet_id
-  JOIN files f ON f.id = v.file_id
-  JOIN lanes l ON l.id = p.lane_id
-  JOIN runs r ON r.id = f.run_id;
-DROP VIEW IF EXISTS packet_view;
-CREATE VIEW packet_view AS
-  SELECT p.id, r.root AS run, l.source, f.rel AS file, p.apid,
-         CASE p.ptype WHEN 0 THEN 'tm' WHEN 1 THEN 'tc' END AS type,
-         p.seq, p.length,
-         strftime('%Y-%m-%dT%H:%M:%f', p.receive_ns / 1000000000.0, 'unixepoch') AS receive_time,
-         strftime('%Y-%m-%dT%H:%M:%f', p.packet_ns / 1000000000.0, 'unixepoch') AS packet_time,
-         p.label, p.idx, p.offset, p.ptype, p.receive_ns, p.packet_ns
-  FROM packets p
-  JOIN files f ON f.id = p.file_id
-  JOIN lanes l ON l.id = p.lane_id
-  JOIN runs r ON r.id = f.run_id;
+-- One row per segment file of packets; see pure::segment.
+CREATE TABLE IF NOT EXISTS segments (
+  file_id INTEGER PRIMARY KEY REFERENCES files(id),
+  name TEXT NOT NULL UNIQUE,
+  first_packet INTEGER NOT NULL,
+  last_packet INTEGER NOT NULL,
+  receive_min INTEGER,
+  receive_max INTEGER,
+  receive_shift INTEGER,
+  packet_min INTEGER,
+  packet_max INTEGER,
+  packet_shift INTEGER,
+  order_shift INTEGER NOT NULL
+);
+-- What each segment holds of each lane; a packet lane's count and time
+-- ranges in `lanes` are worked out from these rows.
+CREATE TABLE IF NOT EXISTS segment_lanes (
+  file_id INTEGER NOT NULL REFERENCES files(id),
+  lane_id INTEGER NOT NULL REFERENCES lanes(id),
+  count INTEGER NOT NULL,
+  receive_min INTEGER,
+  receive_max INTEGER,
+  receive_count INTEGER NOT NULL,
+  packet_min INTEGER,
+  packet_max INTEGER,
+  packet_count INTEGER NOT NULL,
+  order_min INTEGER NOT NULL,
+  order_max INTEGER NOT NULL,
+  PRIMARY KEY (lane_id, file_id)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS segment_lanes_file ON segment_lanes (file_id);
+-- Hands out the serial in each segment's name; AUTOINCREMENT never hands
+-- out a committed one again, so no name a reader listed is ever reused.
+CREATE TABLE IF NOT EXISTS segment_serial (id INTEGER PRIMARY KEY AUTOINCREMENT);
 DROP VIEW IF EXISTS log_view;
 CREATE VIEW log_view AS
   SELECT g.id, r.root AS run, l.source, f.rel AS file,
@@ -178,6 +159,34 @@ CREATE VIEW file_view AS
   FROM files f
   JOIN runs r ON r.id = f.run_id;
 ";
+
+/// The two views over `packets` and `field_values`, each a statement of its
+/// own: a store opened only for reading, last written by a build whose
+/// views were other than these, shadows them with temporary views made from
+/// these statements (see `shell::store`). Each reads one table, with the
+/// run, file, source and packet columns the tables carry beside their own
+/// (see `shell::vtab`), so the constraints a query puts on them, and the
+/// order it asks for, reach the table and nothing is joined that SQLite
+/// could put first: the rows are those of the views that joined `runs`,
+/// `files`, `lanes` and `packets`. The times as text are made by the
+/// tables as `strftime('%Y-%m-%dT%H:%M:%f', ns / 1000000000.0, 'unixepoch')`
+/// made them, byte for byte, and have no type, as that expression had none.
+pub const VIEWS: [(&str, &str); 2] = [("value_view", VALUE_VIEW), ("packet_view", PACKET_VIEW)];
+
+pub const VALUE_VIEW: &str = "CREATE VIEW value_view AS
+  SELECT v.packet_id AS id, v.pl_run AS run, v.pl_source AS source, v.pl_file AS file,
+         v.pl_apid AS apid, v.packet, v.field, v.num AS value, v.text,
+         v.pl_receive_time AS receive_time, v.pl_packet_time AS packet_time,
+         v.pl_idx AS idx, v.pl_receive_ns AS receive_ns, v.pl_packet_ns AS packet_ns
+  FROM field_values v";
+
+pub const PACKET_VIEW: &str = "CREATE VIEW packet_view AS
+  SELECT p.id, p.pl_run AS run, p.pl_source AS source, p.pl_file AS file, p.apid,
+         CASE p.ptype WHEN 0 THEN 'tm' WHEN 1 THEN 'tc' END AS type,
+         p.seq, p.length,
+         p.pl_receive_time AS receive_time, p.pl_packet_time AS packet_time,
+         p.label, p.idx, p.offset, p.ptype, p.receive_ns, p.packet_ns
+  FROM packets p";
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Param {
@@ -323,35 +332,6 @@ impl Clock {
             Clock::Order => None,
         }
     }
-
-    /// What to write after `packets` and any alias in a query that reads a
-    /// window of every lane of a run: the index that finds packets by this clock, so
-    /// that the cost follows the width of the window.
-    ///
-    /// The index is named because SQLite, left to choose, takes a lane-first
-    /// index and visits the lanes one at a time, sorting afterwards.
-    fn all_lanes(self) -> &'static str {
-        match self {
-            Clock::Receive => "INDEXED BY packets_receive",
-            Clock::Packet => "INDEXED BY packets_packet",
-            // By id, which is the table's own order and needs no index.
-            Clock::Order => "NOT INDEXED",
-        }
-    }
-
-    /// What to write after `packets` and any alias in a query that reads a
-    /// window of one lane: the index that finds a lane's packets by this clock, so that
-    /// the cost follows that lane's packets and not everything else logged
-    /// at the same time.
-    fn one_lane(self) -> &'static str {
-        match self {
-            Clock::Receive => "INDEXED BY packets_lane_receive",
-            Clock::Packet => "INDEXED BY packets_lane_packet",
-            // By id, as for every lane: no index holds a lane's ids in
-            // order, and SQLite would otherwise read the whole lane.
-            Clock::Order => "NOT INDEXED",
-        }
-    }
 }
 
 const RUN_LANES: &str = "(SELECT id FROM lanes WHERE run_id = ?)";
@@ -398,14 +378,36 @@ pub fn run_files(run: i64) -> Query {
     )
 }
 
-pub fn run_findings(run: i64) -> Query {
+/// What a run's findings are ordered by, without their packets' times,
+/// which come from the segment files: id, whether it is only information,
+/// packet id. See [`run_findings`] for the order.
+pub fn run_finding_keys(run: i64) -> Query {
+    Query::new(
+        "SELECT id, severity = 'info', packet_id FROM findings WHERE run_id = ?",
+        vec![run.into()],
+    )
+}
+
+/// Some of a run's findings, by id (a JSON array of them), without their
+/// packets' times. Columns: id, severity, kind, message, lane, file,
+/// packet, file's rel.
+pub fn findings_by_id(run: i64, ids_json: &str) -> Query {
     Query::new(
         "SELECT x.id, x.severity, x.kind, x.message, x.lane_id, x.file_id, x.packet_id,
-                p.receive_ns, p.packet_ns,
                 COALESCE((SELECT f.rel FROM files f WHERE f.id = x.file_id), '')
-         FROM findings x LEFT JOIN packets p ON p.id = x.packet_id
-         WHERE x.run_id = ?
-         ORDER BY x.severity = 'info', COALESCE(p.receive_ns, p.packet_ns, x.packet_id, 0), x.id",
+         FROM findings x
+         WHERE x.run_id = ? AND x.id IN (SELECT value FROM json_each(?))",
+        vec![run.into(), ids_json.into()],
+    )
+}
+
+/// The segments of a run, in id order. Columns: name, first packet id,
+/// last packet id.
+pub fn run_segment_ranges(run: i64) -> Query {
+    Query::new(
+        "SELECT name, first_packet, last_packet FROM segments
+         WHERE file_id IN (SELECT id FROM files WHERE run_id = ?)
+         ORDER BY first_packet",
         vec![run.into()],
     )
 }
@@ -415,26 +417,6 @@ pub fn bucket_width(from: i64, to: i64, buckets: i64) -> i64 {
     let span = to.saturating_sub(from).saturating_add(1).max(1);
     let buckets = buckets.max(1);
     (span / buckets + i64::from(span % buckets != 0)).max(1)
-}
-
-/// Packet counts per lane and bucket. Columns: lane, bucket, count.
-pub fn packet_density(run: i64, clock: Clock, from: i64, to: i64, buckets: i64) -> Query {
-    let c = clock.packet_column();
-    let index = clock.all_lanes();
-    Query::new(
-        format!(
-            "SELECT lane_id, ({c} - ?) / ? AS b, COUNT(*) FROM packets {index}
-             WHERE {c} BETWEEN ? AND ? AND lane_id IN {RUN_LANES}
-             GROUP BY lane_id, b"
-        ),
-        vec![
-            from.into(),
-            bucket_width(from, to, buckets).into(),
-            from.into(),
-            to.into(),
-            run.into(),
-        ],
-    )
 }
 
 /// Text log entry counts per lane and bucket, or `None` on a clock with no
@@ -473,95 +455,6 @@ pub fn run_series(run: i64) -> Query {
     )
 }
 
-/// One kept field of one lane over a window, reduced to the lowest and
-/// highest value in each bucket. Columns: bucket, min, max, count.
-///
-/// `CROSS JOIN` makes SQLite start from the lane's packets in the window
-/// and look their values up, so the cost follows the window. Left to
-/// itself it starts from every stored value of the field, however narrow
-/// the view.
-#[allow(clippy::too_many_arguments)]
-pub fn value_series(
-    run: i64,
-    clock: Clock,
-    lane: i64,
-    packet: &str,
-    field: &str,
-    from: i64,
-    to: i64,
-    buckets: i64,
-) -> Query {
-    let grid = (from, bucket_width(from, to, buckets));
-    series_range(run, clock, lane, Some((packet, field)), grid, from, to)
-}
-
-/// How long after its own time each packet of a lane was received, in
-/// milliseconds, by bucket. Columns: bucket, min, max, count.
-pub fn lag_series(run: i64, clock: Clock, lane: i64, from: i64, to: i64, buckets: i64) -> Query {
-    let grid = (from, bucket_width(from, to, buckets));
-    series_range(run, clock, lane, None, grid, from, to)
-}
-
-/// A series (a kept field, or arrival delay if `field` is `None`) read from
-/// the packets whose time lies in `lo..=hi`, into buckets counted from
-/// `grid.0` and `grid.1` wide.
-fn series_range(
-    run: i64,
-    clock: Clock,
-    lane: i64,
-    field: Option<(&str, &str)>,
-    grid: (i64, i64),
-    lo: i64,
-    hi: i64,
-) -> Query {
-    let c = clock.packet_column();
-    let index = clock.one_lane();
-    let mut params: Vec<Param> = vec![
-        grid.0.into(),
-        grid.1.into(),
-        lane.into(),
-        run.into(),
-        lo.into(),
-        hi.into(),
-    ];
-    let sql = match field {
-        Some((packet, field)) => {
-            params.push(packet.into());
-            params.push(field.into());
-            format!(
-                "SELECT (p.{c} - ?) / ? AS b, MIN(v.num), MAX(v.num), COUNT(*)
-                 FROM packets p {index} CROSS JOIN field_values v ON v.packet_id = p.id
-                 WHERE p.lane_id = ? AND p.lane_id IN {RUN_LANES} AND p.{c} BETWEEN ? AND ?
-                   AND v.packet = ? AND v.field = ? AND v.num IS NOT NULL
-                 GROUP BY b ORDER BY b"
-            )
-        }
-        None => format!(
-            "SELECT ({c} - ?) / ? AS b, MIN(receive_ns - packet_ns) / 1000000.0,
-                    MAX(receive_ns - packet_ns) / 1000000.0, COUNT(*)
-             FROM packets {index}
-             WHERE lane_id = ? AND lane_id IN {RUN_LANES} AND {c} BETWEEN ? AND ?
-               AND receive_ns IS NOT NULL AND packet_ns IS NOT NULL
-             GROUP BY b ORDER BY b"
-        ),
-    };
-    Query::new(sql, params)
-}
-
-/// Individual packets in a window. Columns: id, lane, time, seq, length.
-pub fn packet_items(run: i64, clock: Clock, from: i64, to: i64, limit: i64) -> Query {
-    let c = clock.packet_column();
-    let index = clock.all_lanes();
-    Query::new(
-        format!(
-            "SELECT id, lane_id, {c}, seq, length FROM packets {index}
-             WHERE {c} BETWEEN ? AND ? AND lane_id IN {RUN_LANES}
-             ORDER BY {c} LIMIT ?"
-        ),
-        vec![from.into(), to.into(), run.into(), limit.into()],
-    )
-}
-
 /// Individual log entries in a window. Columns: id, lane, time, text.
 pub fn log_items(run: i64, clock: Clock, from: i64, to: i64, limit: i64) -> Option<Query> {
     let c = clock.log_column()?;
@@ -573,16 +466,6 @@ pub fn log_items(run: i64, clock: Clock, from: i64, to: i64, limit: i64) -> Opti
         ),
         vec![from.into(), to.into(), run.into(), limit.into()],
     ))
-}
-
-pub fn packet_detail(id: i64) -> Query {
-    Query::new(
-        "SELECT p.id, p.idx, p.offset, p.length, p.receive_ns, p.packet_ns, p.apid, p.ptype,
-                p.seq, p.label, p.lane_id, f.path, f.rel, l.source, f.run_id, f.format, p.sum
-         FROM packets p JOIN files f ON f.id = p.file_id JOIN lanes l ON l.id = p.lane_id
-         WHERE p.id = ?",
-        vec![id.into()],
-    )
 }
 
 pub fn log_detail(id: i64) -> Query {
@@ -627,37 +510,19 @@ pub fn files_under(prefix: &str) -> Query {
 pub const RUN_BY_ROOT: &str = "SELECT id, config FROM runs WHERE root = ?";
 /// Files a run holds. Columns: path, rel.
 pub const RUN_FILE_PATHS: &str = "SELECT path, rel FROM files WHERE run_id = ? ORDER BY rel";
-/// Statements that empty a run, each taking the run id. Used when its
-/// configuration changes, because names, clocks and time formats are
-/// applied as files are read.
-/// The ids of a file's packets, as `BETWEEN` wants them. A file's packets
-/// are numbered in one unbroken run as it is read, and the file's row keeps
-/// the first and last (`first_packet`, `last_packet`; null if it held
-/// none). What was read from a file is found by that range, which the
-/// tables are already in order of, and so needs no index by file.
-const FILE_PACKETS: &str = "(SELECT first_packet FROM files WHERE id = ?1)
-                                AND (SELECT last_packet FROM files WHERE id = ?1)";
-
-/// Removes the packets of one file and their kept values. Takes the file
-/// id; the file's row must still be there.
-pub fn delete_file_packets() -> [String; 2] {
-    [
-        format!("DELETE FROM field_values WHERE packet_id BETWEEN {FILE_PACKETS}"),
-        format!("DELETE FROM packets WHERE id BETWEEN {FILE_PACKETS}"),
-    ]
-}
-
 /// The files of a run. Columns: id.
 pub const RUN_FILE_IDS: &str = "SELECT id FROM files WHERE run_id = ?";
 
-/// Removes everything read for a run but the run itself, each taking the
-/// run id. The packets and kept values go first, file by file, with
-/// [`delete_file_packets`].
-pub const RESET_RUN: [&str; 8] = [
+/// Statements that empty a run, each taking the run id. Used when its
+/// configuration changes, because names, clocks and time formats are
+/// applied as files are read. The run's segment files are removed after
+/// the transaction commits.
+pub const RESET_RUN: [&str; 9] = [
+    "DELETE FROM segments WHERE file_id IN (SELECT id FROM files WHERE run_id = ?)",
+    "DELETE FROM segment_lanes WHERE file_id IN (SELECT id FROM files WHERE run_id = ?)",
     "DELETE FROM file_series WHERE file_id IN (SELECT id FROM files WHERE run_id = ?)",
     "DELETE FROM logs WHERE file_id IN (SELECT id FROM files WHERE run_id = ?)",
     "DELETE FROM findings WHERE run_id = ?",
-    "DELETE FROM coarse_series WHERE lane_id IN (SELECT id FROM lanes WHERE run_id = ?)",
     "DELETE FROM coarse WHERE lane_id IN (SELECT id FROM lanes WHERE run_id = ?)",
     "DELETE FROM coarse_meta WHERE run_id = ?",
     "DELETE FROM lanes WHERE run_id = ?",
@@ -669,9 +534,10 @@ pub const RUN_ID: &str = "SELECT id FROM runs WHERE root = ?";
 /// A file of a run by its path within the run. Columns: id, size, checksum.
 pub const FILE_BY_REL: &str = "SELECT id, size, checksum FROM files WHERE run_id = ? AND rel = ?";
 /// Statements that remove one file and what was read from it, each taking
-/// the file id. Its packets and kept values go first, with
-/// [`delete_file_packets`].
-pub const DELETE_FILE: [&str; 5] = [
+/// the file id. Its segment file is removed after the transaction commits.
+pub const DELETE_FILE: [&str; 7] = [
+    "DELETE FROM segments WHERE file_id = ?",
+    "DELETE FROM segment_lanes WHERE file_id = ?",
     "DELETE FROM file_series WHERE file_id = ?",
     "DELETE FROM logs WHERE file_id = ?",
     "DELETE FROM findings WHERE file_id = ?",
@@ -690,46 +556,143 @@ pub const INSERT_LANE: &str =
      VALUES (?, ?, ?, ?, ?, ?)";
 pub const LANE_ID: &str = "SELECT id FROM lanes
      WHERE run_id = ? AND source = ? AND kind = ? AND apid = ? AND ptype = ? AND file_id = ?";
-pub const NEXT_PACKET_ID: &str = "SELECT COALESCE(MAX(id), 0) + 1 FROM packets";
-pub const INSERT_PACKET: &str = "INSERT INTO packets
-     (id, file_id, lane_id, idx, offset, length, receive_ns, packet_ns, apid, ptype, seq, sum, label)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)";
+/// The id the next file's first packet gets: one more than the highest any
+/// segment holds. A file's packets are numbered from there with no gaps.
+pub const NEXT_PACKET_ID: &str = "SELECT COALESCE(MAX(last_packet), 0) + 1 FROM segments";
 pub const INSERT_LOG: &str =
     "INSERT INTO logs (file_id, lane_id, offset, log_ns, text) VALUES (?, ?, ?, ?, ?)";
-/// One kept field value of one packet: the number, the text, or both.
-pub const INSERT_VALUE: &str = "INSERT INTO field_values (packet_id, file_id, packet, field, num, text) VALUES (?, ?, ?, ?, ?, ?)";
 /// How many numbers one file holds of one kept field of one lane.
 pub const INSERT_FILE_SERIES: &str =
     "INSERT INTO file_series (file_id, lane_id, packet, field, count) VALUES (?, ?, ?, ?, ?)";
 pub const INSERT_FINDING: &str = "INSERT INTO findings
      (run_id, file_id, lane_id, packet_id, severity, kind, message) VALUES (?, ?, ?, ?, ?, ?, ?)";
 pub const DELETE_CROSS_FINDINGS: &str = "DELETE FROM findings WHERE run_id = ? AND file_id IS NULL";
+/// Records that a run's end-of-ingest step is owed; in the transaction
+/// that changes one of its files. Takes the run id.
+pub const MARK_UNFINISHED: &str = "INSERT OR IGNORE INTO unfinished (run_id) VALUES (?)";
+/// Whether a run's end-of-ingest step is owed. Takes the run id; one row if
+/// so.
+pub const IS_UNFINISHED: &str = "SELECT 1 FROM unfinished WHERE run_id = ?";
+/// Clears the debt; in the transaction of the end-of-ingest step. Takes the
+/// run id.
+pub const CLEAR_UNFINISHED: &str = "DELETE FROM unfinished WHERE run_id = ?";
 
-/// Recomputes the per-lane totals and time ranges for a run.
-/// Sets each packet lane's count and time ranges from its packets, in two
-/// statements run in this order: the first clears them, so that a lane
-/// whose packets are all gone reads as empty; the second fills them in from
-/// one pass over the run's packets, lane by lane in the lane-first index,
-/// which holds everything asked for. No other run's packets are read.
-pub const REFRESH_PACKET_LANES: [&str; 2] = [
-    "UPDATE lanes SET
+// ---- segments ------------------------------------------------------------------
+//
+// Each packet file's packets are also written to a segment file beside the
+// store (see `pure::segment`); the `segments` table lists them.
+
+/// Takes file id, name, first and last packet id, receive min, max and
+/// shift, packet min, max and shift, order shift.
+pub const INSERT_SEGMENT: &str = "INSERT INTO segments
+     (file_id, name, first_packet, last_packet, receive_min, receive_max, receive_shift,
+      packet_min, packet_max, packet_shift, order_shift)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)";
+/// Takes a new serial for a segment's name: the row's id, read with
+/// `last_insert_rowid`, then [`DROP_SEGMENT_SERIAL`].
+pub const NEXT_SEGMENT_SERIAL: &str = "INSERT INTO segment_serial DEFAULT VALUES";
+pub const DROP_SEGMENT_SERIAL: &str = "DELETE FROM segment_serial";
+
+// What files read in parallel are foreseen to get: the ids SQLite hands
+// out are one more than the highest in use (the serial one more than the
+// highest ever), so these are read once, and what each file stored does
+// to them is followed (see `shell::store`). Each file's own statements
+// then check the ids it was given.
+
+/// The files of a run by path within it. Columns: rel, id, size, checksum.
+pub const RUN_FILE_IDENTITIES: &str = "SELECT rel, id, size, checksum FROM files WHERE run_id = ?";
+/// Every file's id. Columns: id.
+pub const ALL_FILE_IDS: &str = "SELECT id FROM files";
+/// Every lane. Columns: id, run id, source, kind, apid, ptype, file id.
+pub const ALL_LANES: &str = "SELECT id, run_id, source, kind, apid, ptype, file_id FROM lanes";
+/// Every segment's file and last packet id. Columns: file id, last packet.
+pub const ALL_SEGMENT_ENDS: &str = "SELECT file_id, last_packet FROM segments";
+/// The last serial handed out, if any. Columns: serial.
+pub const LAST_SEGMENT_SERIAL: &str =
+    "SELECT seq FROM sqlite_sequence WHERE name = 'segment_serial'";
+/// The segment of one file, if it has one. Columns: name.
+pub const FILE_SEGMENT: &str = "SELECT name FROM segments WHERE file_id = ?";
+/// The segments of a run's files. Columns: name.
+pub const RUN_SEGMENTS: &str =
+    "SELECT name FROM segments WHERE file_id IN (SELECT id FROM files WHERE run_id = ?)";
+/// Every segment the store lists. Columns: name.
+pub const ALL_SEGMENTS: &str = "SELECT name FROM segments";
+
+/// The segments a statement over `packets` or `field_values` reads, in id
+/// order. Columns: file id, name, first and last packet id, lowest and
+/// highest receive time, lowest and highest packet time, the file's run
+/// and its path within the run.
+pub const MANIFEST_SEGMENTS: &str = "SELECT s.file_id, s.name, s.first_packet, s.last_packet,
+            s.receive_min, s.receive_max, s.packet_min, s.packet_max, f.run_id, f.rel
+     FROM segments s JOIN files f ON f.id = s.file_id ORDER BY s.first_packet";
+/// What each segment holds of each lane. Columns: file id, lane id, how
+/// many packets, how many have a receive time, how many a packet time.
+pub const MANIFEST_LANES: &str =
+    "SELECT file_id, lane_id, count, receive_count, packet_count FROM segment_lanes";
+/// Every lane's source, APID and type (-1 for none). Columns: id, source,
+/// APID, type.
+pub const MANIFEST_LANE_FACTS: &str = "SELECT id, source, apid, ptype FROM lanes";
+/// Every run's folder. Columns: id, root.
+pub const MANIFEST_RUNS: &str = "SELECT id, root FROM runs";
+/// How many numbers are kept, about, for the planner. Columns: count.
+pub const MANIFEST_VALUES: &str = "SELECT COALESCE(SUM(count), 0) FROM file_series";
+
+/// The segments of a run holding packets whose time on `clock` may lie in
+/// `from..=to`, in id order. Columns: name, first packet id, lowest and
+/// highest value on the clock.
+pub fn segments_in_window(run: i64, clock: Clock, from: i64, to: i64) -> Query {
+    let (min, max) = match clock {
+        Clock::Receive => ("receive_min", "receive_max"),
+        Clock::Packet => ("packet_min", "packet_max"),
+        Clock::Order => ("first_packet", "last_packet"),
+    };
+    Query::new(
+        format!(
+            "SELECT name, first_packet, {min}, {max} FROM segments
+             WHERE file_id IN (SELECT id FROM files WHERE run_id = ?)
+               AND {min} <= ? AND {max} >= ?
+             ORDER BY first_packet"
+        ),
+        vec![run.into(), to.into(), from.into()],
+    )
+}
+
+/// The segment holding a packet, and its file. Columns: name, first packet
+/// id, path, rel, run id, format.
+pub fn packet_segment(id: i64) -> Query {
+    Query::new(
+        "SELECT s.name, s.first_packet, f.path, f.rel, f.run_id, f.format
+         FROM segments s JOIN files f ON f.id = s.file_id
+         WHERE ?1 BETWEEN s.first_packet AND s.last_packet",
+        vec![id.into()],
+    )
+}
+
+/// A lane's source. Columns: source.
+pub fn lane_source(lane: i64) -> Query {
+    Query::new("SELECT source FROM lanes WHERE id = ?", vec![lane.into()])
+}
+
+/// Takes file id, lane id, count, receive min, max and count, packet min,
+/// max and count, first and last packet id: what one segment holds of one
+/// lane.
+pub const INSERT_SEGMENT_LANE: &str = "INSERT INTO segment_lanes
+     (file_id, lane_id, count, receive_min, receive_max, receive_count,
+      packet_min, packet_max, packet_count, order_min, order_max)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)";
+
+/// Sets each packet lane's count and time ranges for a run from what its
+/// segments hold of it (`segment_lanes`), which is kept as each file is
+/// read and removed with the file. A lane none of whose packets are left
+/// reads as empty. No packet is read.
+pub const LANES_FROM_SEGMENTS: &str = "UPDATE lanes SET
        (count, receive_min, receive_max, receive_count,
         packet_min, packet_max, packet_count, order_min, order_max) =
-       (0, NULL, NULL, 0, NULL, NULL, 0, NULL, NULL)
-     WHERE run_id = ? AND kind != 'log'",
-    "UPDATE lanes SET
-       (count, receive_min, receive_max, receive_count,
-        packet_min, packet_max, packet_count, order_min, order_max) =
-       (s.n, s.r_min, s.r_max, s.r_n, s.p_min, s.p_max, s.p_n, s.o_min, s.o_max)
-     FROM (SELECT lane_id, COUNT(*) AS n,
-                  MIN(receive_ns) AS r_min, MAX(receive_ns) AS r_max, COUNT(receive_ns) AS r_n,
-                  MIN(packet_ns) AS p_min, MAX(packet_ns) AS p_max, COUNT(packet_ns) AS p_n,
-                  MIN(id) AS o_min, MAX(id) AS o_max
-           FROM packets INDEXED BY packets_lane_receive
-           WHERE lane_id IN (SELECT id FROM lanes WHERE run_id = ?1)
-           GROUP BY lane_id) AS s
-     WHERE lanes.id = s.lane_id AND lanes.run_id = ?1 AND lanes.kind != 'log'",
-];
+       (SELECT COALESCE(SUM(count), 0), MIN(receive_min), MAX(receive_max),
+               COALESCE(SUM(receive_count), 0), MIN(packet_min), MAX(packet_max),
+               COALESCE(SUM(packet_count), 0), MIN(order_min), MAX(order_max)
+        FROM segment_lanes WHERE lane_id = lanes.id)
+     WHERE run_id = ? AND kind != 'log'";
 pub const REFRESH_LOG_LANES: &str = "UPDATE lanes SET
        (count, receive_min, receive_max, receive_count, packet_min, packet_max, packet_count) =
        (SELECT COUNT(*), MIN(log_ns), MAX(log_ns), COUNT(log_ns),
@@ -754,89 +717,8 @@ pub fn lane_pairs(run: i64) -> Query {
 }
 
 // Whether a packet of one lane is also in another is asked by the checksum
-// of its bytes. An index of every packet by checksum would answer that, but
-// checksums come in no order, so keeping one up to date touches a different
-// page for every packet read: it was most of the time an ingest took, and
-// what made ingest need a large page cache. Instead, once the files are
-// read, the packets of the streams that more than one source logged are
-// copied to a temporary table, sorted by checksum as they are written. The
-// comparisons below read that table, and it is dropped when they are done.
-
-/// Drops the temporary table of [`hop_stage`], if a failed ingest left one.
-pub const HOP_UNSTAGE: &str = "DROP TABLE IF EXISTS temp.hop";
-
-/// The statements that make `temp.hop`: the packets of a run's lanes that
-/// have a counterpart from another source, kept in order of checksum and
-/// lane. The run's packets are found by its files' id ranges, so no other
-/// run is read.
-///
-/// The table is its own index (`WITHOUT ROWID`) and is filled in its own
-/// order, from one sort: nothing is written twice, and reading it from end
-/// to end asks about each checksum beside the last. The sequence count and
-/// length are there for the tracing of interleaved streams, which matches
-/// on them too.
-pub fn hop_stage(run: i64) -> Vec<Query> {
-    vec![
-        Query::new(
-            "CREATE TEMP TABLE hop (
-               sum INTEGER NOT NULL, lane_id INTEGER NOT NULL, id INTEGER NOT NULL,
-               seq INTEGER, length INTEGER,
-               PRIMARY KEY (sum, lane_id, id)
-             ) WITHOUT ROWID",
-            vec![],
-        ),
-        Query::new(
-            "INSERT INTO temp.hop (sum, lane_id, id, seq, length)
-             SELECT p.sum, p.lane_id, p.id, p.seq, p.length
-             FROM files f CROSS JOIN packets p NOT INDEXED
-               ON p.id BETWEEN f.first_packet AND f.last_packet
-             WHERE f.run_id = ?1 AND p.lane_id IN (
-               SELECT a.id FROM lanes a JOIN lanes b
-                 ON b.run_id = a.run_id AND b.kind = 'packet' AND b.apid = a.apid
-                AND b.ptype = a.ptype AND b.source != a.source
-               WHERE a.run_id = ?1 AND a.kind = 'packet')
-             ORDER BY p.sum, p.lane_id, p.id",
-            vec![run.into()],
-        ),
-    ]
-}
-
-/// How every lane of a run compares with each lane that carries the same
-/// stream from another source, matching packets by the checksum of their
-/// bytes. Reads `temp.hop`, which [`hop_stage`] must have made.
-///
-/// One row for each pair (`a`, `b`) where `a` has packets that `b` lacks
-/// between the first and last packet they share. Columns: lane `a`, lane
-/// `b`, packets of `a` also in `b`, packets of `a` missing from `b` within
-/// that span, the id of the first such packet.
-///
-/// The packets are read twice in all, however many pairs there are: once
-/// to find what each pair shares and once to count what is missing.
-/// `CROSS JOIN` keeps SQLite to that order. Asking pair by pair instead
-/// reads every packet once per pair.
-pub fn hop_compare_all(run: i64) -> Query {
-    Query::new(
-        "WITH pair AS MATERIALIZED (
-           SELECT a.id AS a, b.id AS b
-           FROM lanes a JOIN lanes b
-             ON b.run_id = a.run_id AND b.kind = 'packet' AND b.apid = a.apid
-            AND b.ptype = a.ptype AND b.source != a.source
-           WHERE a.run_id = ?1 AND a.kind = 'packet'),
-         shared AS MATERIALIZED (
-           SELECT pair.a AS a, pair.b AS b, COUNT(*) AS n, MIN(p.id) AS lo, MAX(p.id) AS hi
-           FROM temp.hop p CROSS JOIN pair ON pair.a = p.lane_id
-           WHERE EXISTS (SELECT 1 FROM temp.hop q
-                         WHERE q.sum = p.sum AND q.lane_id = pair.b)
-           GROUP BY pair.a, pair.b)
-         SELECT shared.a, shared.b, shared.n, COUNT(*), MIN(p.id)
-         FROM temp.hop p CROSS JOIN shared ON shared.a = p.lane_id
-         WHERE p.id BETWEEN shared.lo AND shared.hi
-           AND NOT EXISTS (SELECT 1 FROM temp.hop q
-                           WHERE q.sum = p.sum AND q.lane_id = shared.b)
-         GROUP BY shared.a, shared.b",
-        vec![run.into()],
-    )
-}
+// of its bytes, from the checksum sections of the run's segment files: see
+// `pure::cross` and `shell::cross`.
 
 /// Streams with a per-file finding of the given kind.
 /// Columns: lane, source, apid, ptype, packet id of the finding.
@@ -850,32 +732,15 @@ pub fn lanes_with_finding(run: i64, kind: &str) -> Query {
     )
 }
 
-/// Which other sources hold copies of a lane's packets. The lane's own
-/// packets are read from the store, by lane, and each is looked for in
-/// `temp.hop`, which [`hop_stage`] must have made.
-/// Columns: source, number of the lane's packets found there.
-pub fn lane_origins(run: i64, lane: i64, apid: i64, ptype: i64) -> Query {
-    Query::new(
-        "SELECT l.source,
-                SUM((SELECT COUNT(*) FROM packets p INDEXED BY packets_lane_receive
-                     WHERE p.lane_id = ?1 AND EXISTS (
-                       SELECT 1 FROM temp.hop q
-                       WHERE q.sum = p.sum AND q.lane_id = l.id
-                         AND q.seq = p.seq AND q.length = p.length))) AS n
-         FROM lanes l
-         WHERE l.run_id = ?2 AND l.kind = 'packet' AND l.apid = ?3 AND l.ptype = ?4
-           AND l.id != ?1
-         GROUP BY l.source HAVING n > 0 ORDER BY l.source",
-        vec![lane.into(), run.into(), apid.into(), ptype.into()],
-    )
-}
-
-// ---- pre-counted density ---------------------------------------------------
+// ---- pre-counted density of text logs -------------------------------------------
 //
-// Counting every packet of a long run for each redraw is too slow, so after
-// an ingest the store keeps counts per lane in `COARSE_BUCKETS` fixed buckets
-// per clock. A view whose own buckets are at least that wide is drawn from
-// those counts; a narrower view covers little enough to count directly.
+// Packets are counted from their segment files (see `pure::segment`). Text
+// log entries are counted from the `logs` table, and counting every entry
+// of a long run for each redraw would be slow, so after an ingest the store
+// keeps counts per log lane in `COARSE_BUCKETS` fixed buckets per clock. A
+// view whose own buckets are at least that wide is drawn from those counts;
+// a narrower view covers little enough to count directly. The buckets lie
+// on a grid set by the whole run, packets included, on each clock.
 
 /// Buckets kept per run and clock.
 pub const COARSE_BUCKETS: i64 = 4096;
@@ -907,28 +772,25 @@ pub fn run_extents(run: i64) -> Query {
     )
 }
 
-/// The statements that fill the pre-counted buckets for one clock of a run
-/// whose values on that clock span `min..=max`.
-pub fn build_coarse(run: i64, clock: Clock, min: i64, max: i64) -> Vec<Query> {
+/// The statements that fill the pre-counted log buckets for one clock of a
+/// run whose values on that clock span `min..=max`: the grid, and on a
+/// clock with a place for text logs, their counts.
+pub fn build_log_coarse(run: i64, clock: Clock, min: i64, max: i64) -> Vec<Query> {
     let width = bucket_width(min, max, COARSE_BUCKETS);
     let mut out = vec![Query::new(
         "INSERT INTO coarse_meta (run_id, clock, origin, width) VALUES (?, ?, ?, ?)",
         vec![run.into(), clock.code().into(), min.into(), width.into()],
     )];
-    let mut fill = |table: &str, column: &str| {
+    if let Some(column) = clock.log_column() {
         out.push(Query::new(
             format!(
                 "INSERT INTO coarse (lane_id, clock, bucket, count)
-                 SELECT lane_id, ?1, ({column} - ?2) / ?3 AS b, COUNT(*) FROM {table}
+                 SELECT lane_id, ?1, ({column} - ?2) / ?3 AS b, COUNT(*) FROM logs
                  WHERE {column} IS NOT NULL AND lane_id IN (SELECT id FROM lanes WHERE run_id = ?4)
                  GROUP BY lane_id, b"
             ),
             vec![clock.code().into(), min.into(), width.into(), run.into()],
         ));
-    };
-    fill("packets", clock.packet_column());
-    if let Some(column) = clock.log_column() {
-        fill("logs", column);
     }
     out
 }
@@ -938,27 +800,6 @@ pub fn coarse_meta(run: i64, clock: Clock) -> Query {
     Query::new(
         "SELECT origin, width FROM coarse_meta WHERE run_id = ? AND clock = ?",
         vec![run.into(), clock.code().into()],
-    )
-}
-
-/// Counts rows of one table whose time lies in `lo..=hi`, into buckets of
-/// `width` measured from `from`.
-fn range_density(
-    table: &str,
-    column: &str,
-    run: i64,
-    lo: i64,
-    hi: i64,
-    from: i64,
-    width: i64,
-) -> Query {
-    Query::new(
-        format!(
-            "SELECT lane_id, ({column} - ?) / ? AS b, COUNT(*) FROM {table}
-             WHERE {column} BETWEEN ? AND ? AND lane_id IN {RUN_LANES}
-             GROUP BY lane_id, b"
-        ),
-        vec![from.into(), width.into(), lo.into(), hi.into(), run.into()],
     )
 }
 
@@ -989,12 +830,13 @@ fn whole_coarse_buckets(
     Some((first, last, lo, hi))
 }
 
-/// The statements that count a window into `buckets` buckets. Each returns
-/// lane, bucket, count, and together they count every row in the window
-/// exactly once. `coarse` is the origin and width from [`coarse_meta`], if
-/// the run has pre-counted buckets: those are used for the part of the
-/// window they cover whole, and the two ends are counted directly.
-pub fn density(
+/// The statements that count a window's text log entries into `buckets`
+/// buckets. Each returns lane, bucket, count, and together they count every
+/// entry in the window exactly once. `coarse` is the origin and width from
+/// [`coarse_meta`], if the run has pre-counted buckets: those are used for
+/// the part of the window they cover whole, and the two ends are counted
+/// directly. None on a clock with no place for text logs.
+pub fn log_density_stored(
     run: i64,
     clock: Clock,
     from: i64,
@@ -1002,21 +844,19 @@ pub fn density(
     buckets: i64,
     coarse: Option<(i64, i64)>,
 ) -> Vec<Query> {
+    let Some(column) = clock.log_column() else {
+        return Vec::new();
+    };
     let width = bucket_width(from, to, buckets);
-    let direct = |lo: i64, hi: i64| -> Vec<Query> {
-        let mut out = vec![range_density(
-            &format!("packets {}", clock.all_lanes()),
-            clock.packet_column(),
-            run,
-            lo,
-            hi,
-            from,
-            width,
-        )];
-        if let Some(column) = clock.log_column() {
-            out.push(range_density("logs", column, run, lo, hi, from, width));
-        }
-        out
+    let direct = |lo: i64, hi: i64| {
+        Query::new(
+            format!(
+                "SELECT lane_id, ({column} - ?) / ? AS b, COUNT(*) FROM logs
+                 WHERE {column} BETWEEN ? AND ? AND lane_id IN {RUN_LANES}
+                 GROUP BY lane_id, b"
+            ),
+            vec![from.into(), width.into(), lo.into(), hi.into(), run.into()],
+        )
     };
     let whole = match coarse {
         Some((origin, coarse_width)) if coarse_width > 0 && width >= coarse_width => {
@@ -1026,12 +866,12 @@ pub fn density(
         _ => None,
     };
     let Some(((first, last, lo, hi), origin, coarse_width)) = whole else {
-        return direct(from, to);
+        return vec![direct(from, to)];
     };
     let mut out = vec![Query::new(
         "SELECT lane_id, (?1 + bucket * ?2 - ?3) / ?4 AS b, SUM(count) FROM coarse
          WHERE clock = ?5 AND bucket BETWEEN ?6 AND ?7
-           AND lane_id IN (SELECT id FROM lanes WHERE run_id = ?8)
+           AND lane_id IN (SELECT id FROM lanes WHERE run_id = ?8 AND kind = 'log')
          GROUP BY lane_id, b",
         vec![
             origin.into(),
@@ -1045,171 +885,6 @@ pub fn density(
         ],
     )];
     if from < lo {
-        out.extend(direct(from, lo - 1));
-    }
-    if hi < to {
-        out.extend(direct(hi + 1, to));
-    }
-    out
-}
-
-// ---- stored series buckets ---------------------------------------------------
-//
-// A plot of a whole long run reads every packet of its lane. For lanes with
-// enough packets to make that slow, the store keeps, after an ingest, the
-// lowest and highest value in each of a fixed set of buckets, for every
-// kept field and for arrival delay. A view whose own buckets are at least
-// that wide is drawn from those; a narrower view covers little enough of
-// the lane to read directly.
-
-/// Stored series buckets per pre-counted density bucket: 16,384 a run.
-pub const SERIES_PER_COARSE: i64 = 4;
-
-/// Lanes with fewer packets than this on a clock get no stored buckets:
-/// reading them whole is quick, and buckets for every small lane would
-/// cost more room than the lane's values.
-pub const SERIES_MIN_PACKETS: i64 = 8 * SERIES_PER_COARSE * COARSE_BUCKETS;
-
-/// The width of a stored series bucket, from the width of the run's
-/// pre-counted density buckets on the same clock. They share an origin.
-pub fn series_width(coarse_width: i64) -> i64 {
-    (coarse_width / SERIES_PER_COARSE).max(1)
-}
-
-pub const CLEAR_COARSE_SERIES: &str =
-    "DELETE FROM coarse_series WHERE lane_id IN (SELECT id FROM lanes WHERE run_id = ?)";
-
-/// The statements that fill the stored series buckets for one clock of a
-/// run, for lanes with at least `min_packets` on that clock. `origin` and
-/// `coarse_width` are the run's, as in `coarse_meta`. None for the order
-/// clock, which has no lane-first index to read a lane by.
-pub fn build_coarse_series(
-    run: i64,
-    clock: Clock,
-    origin: i64,
-    coarse_width: i64,
-    min_packets: i64,
-) -> Vec<Query> {
-    let (c, counted) = match clock {
-        Clock::Receive => ("receive_ns", "receive_count"),
-        Clock::Packet => ("packet_ns", "packet_count"),
-        Clock::Order => return Vec::new(),
-    };
-    let index = clock.one_lane();
-    let lanes =
-        format!("(SELECT id FROM lanes WHERE run_id = ?4 AND kind = 'packet' AND {counted} >= ?5)");
-    let params: Vec<Param> = vec![
-        clock.code().into(),
-        origin.into(),
-        series_width(coarse_width).into(),
-        run.into(),
-        min_packets.into(),
-    ];
-    vec![
-        Query::new(
-            format!(
-                "INSERT INTO coarse_series (lane_id, clock, packet, field, bucket, lo, hi, count)
-                 SELECT lane_id, ?1, '', '', ({c} - ?2) / ?3 AS b,
-                        MIN(receive_ns - packet_ns) / 1000000.0,
-                        MAX(receive_ns - packet_ns) / 1000000.0, COUNT(*)
-                 FROM packets {index}
-                 WHERE lane_id IN {lanes} AND receive_ns IS NOT NULL AND packet_ns IS NOT NULL
-                 GROUP BY lane_id, b"
-            ),
-            params.clone(),
-        ),
-        Query::new(
-            format!(
-                "INSERT INTO coarse_series (lane_id, clock, packet, field, bucket, lo, hi, count)
-                 SELECT p.lane_id, ?1, v.packet, v.field, (p.{c} - ?2) / ?3 AS b,
-                        MIN(v.num), MAX(v.num), COUNT(*)
-                 FROM packets p {index} CROSS JOIN field_values v ON v.packet_id = p.id
-                 WHERE p.lane_id IN {lanes} AND p.{c} IS NOT NULL AND v.num IS NOT NULL
-                 GROUP BY p.lane_id, v.packet, v.field, b"
-            ),
-            params,
-        ),
-    ]
-}
-
-/// The name a series is stored under: a kept field's packet and field, or
-/// two empty names for arrival delay.
-fn series_key<'a>(field: Option<(&'a str, &'a str)>) -> (&'a str, &'a str) {
-    field.unwrap_or(("", ""))
-}
-
-/// Whether a series has stored buckets on a clock: one row if so.
-pub fn has_coarse_series(lane: i64, clock: Clock, field: Option<(&str, &str)>) -> Query {
-    let (packet, field) = series_key(field);
-    Query::new(
-        "SELECT 1 FROM coarse_series
-         WHERE lane_id = ? AND clock = ? AND packet = ? AND field = ? LIMIT 1",
-        vec![
-            lane.into(),
-            clock.code().into(),
-            packet.into(),
-            field.into(),
-        ],
-    )
-}
-
-/// The statements that reduce a series over a window to `buckets` buckets.
-/// Each returns bucket, min, max, count; a bucket may come from more than
-/// one, and [`merge_series`] joins them. Together they take in every packet
-/// in the window exactly once.
-///
-/// `stored` is the origin and width from [`coarse_meta`] if the series has
-/// stored buckets ([`has_coarse_series`]): those are used for the part of
-/// the window they cover whole, and the two ends are read directly. A
-/// stored bucket goes to the requested bucket its start falls in.
-#[allow(clippy::too_many_arguments)]
-pub fn series(
-    run: i64,
-    clock: Clock,
-    lane: i64,
-    field: Option<(&str, &str)>,
-    from: i64,
-    to: i64,
-    buckets: i64,
-    stored: Option<(i64, i64)>,
-) -> Vec<Query> {
-    let width = bucket_width(from, to, buckets);
-    let direct = |lo: i64, hi: i64| series_range(run, clock, lane, field, (from, width), lo, hi);
-    let whole = match stored {
-        Some((origin, coarse_width)) if coarse_width > 0 => {
-            let stored_width = series_width(coarse_width);
-            (width >= stored_width)
-                .then(|| whole_coarse_buckets(from, to, origin, stored_width))
-                .flatten()
-                .map(|found| (found, origin, stored_width))
-        }
-        _ => None,
-    };
-    let Some(((first, last, lo, hi), origin, stored_width)) = whole else {
-        return vec![direct(from, to)];
-    };
-    let (packet, name) = series_key(field);
-    let mut out = vec![Query::new(
-        "SELECT (?1 + bucket * ?2 - ?3) / ?4 AS b, MIN(lo), MAX(hi), SUM(count)
-         FROM coarse_series
-         WHERE lane_id = ?5 AND lane_id IN (SELECT id FROM lanes WHERE run_id = ?6)
-           AND clock = ?7 AND packet = ?8 AND field = ?9 AND bucket BETWEEN ?10 AND ?11
-         GROUP BY b ORDER BY b",
-        vec![
-            origin.into(),
-            stored_width.into(),
-            from.into(),
-            width.into(),
-            lane.into(),
-            run.into(),
-            clock.code().into(),
-            packet.into(),
-            name.into(),
-            first.into(),
-            last.into(),
-        ],
-    )];
-    if from < lo {
         out.push(direct(from, lo - 1));
     }
     if hi < to {
@@ -1218,7 +893,7 @@ pub fn series(
     out
 }
 
-/// Joins the answers to the statements from [`series`] into one row a
+/// Joins answers that each give bucket, min, max, count into one row a
 /// bucket, in bucket order: the lowest min, the highest max, the counts
 /// added.
 pub fn merge_series(parts: &[&Table]) -> Table {
@@ -1299,56 +974,52 @@ mod tests {
         assert_eq!(Clock::parse("wall"), None);
         assert_eq!(Clock::Order.packet_column(), "id");
         assert!(log_density(1, Clock::Order, 0, 1, 10).is_none());
-        let q = packet_density(3, Clock::Packet, 100, 199, 10);
-        assert!(q.sql.contains("packet_ns BETWEEN"));
-        assert_eq!(
-            q.params,
-            vec![100.into(), 10.into(), 100.into(), 199.into(), 3.into()]
-        );
     }
 
     #[test]
-    fn density_uses_pre_counted_buckets_only_when_they_are_fine_enough() {
+    fn log_density_uses_pre_counted_buckets_only_when_they_are_fine_enough() {
         // Whole run: view buckets (250) are wider than the stored ones (100).
-        let wide = density(1, Clock::Receive, 1_000, 100_999, 400, Some((1_000, 100)));
+        let wide = log_density_stored(1, Clock::Receive, 1_000, 100_999, 400, Some((1_000, 100)));
         assert_eq!(wide.len(), 1);
-        assert!(wide[0].sql.contains("FROM coarse"));
+        assert!(wide[0].sql.contains("FROM coarse") && wide[0].sql.contains("kind = 'log'"));
         assert_eq!(wide[0].params[5], Param::Int(0));
         assert_eq!(wide[0].params[6], Param::Int(999));
-        // Zoomed in: view buckets (5) are narrower, so count the rows.
-        let narrow = density(1, Clock::Receive, 50_000, 51_999, 400, Some((1_000, 100)));
-        assert_eq!(narrow.len(), 2);
-        assert!(narrow.iter().all(|q| !q.sql.contains("FROM coarse")));
-        assert!(narrow[0].sql.contains("FROM packets"));
-        assert!(narrow[1].sql.contains("FROM logs"));
-        // No stored buckets, and a clock with no text logs.
-        assert_eq!(density(1, Clock::Order, 0, 99_999, 400, None).len(), 1);
+        // Zoomed in: view buckets (5) are narrower, so count the entries.
+        let narrow = log_density_stored(1, Clock::Receive, 50_000, 51_999, 400, Some((1_000, 100)));
+        assert_eq!(narrow.len(), 1);
+        assert!(narrow[0].sql.contains("FROM logs"));
+        // No stored buckets; and a clock with no text logs.
+        assert_eq!(
+            log_density_stored(1, Clock::Packet, 0, 99_999, 400, None).len(),
+            1
+        );
+        assert!(log_density_stored(1, Clock::Order, 0, 99, 2, Some((1_000, 100))).is_empty());
         // A window that starts before the stored origin.
-        let early = density(1, Clock::Receive, -5_000, 100_999, 400, Some((1_000, 100)));
+        let early = log_density_stored(1, Clock::Receive, -5_000, 100_999, 400, Some((1_000, 100)));
         assert_eq!(early[0].params[5], Param::Int(-60));
     }
 
     #[test]
-    fn coarse_build_statements() {
-        let q = build_coarse(7, Clock::Packet, 1_000, 410_599);
-        assert_eq!(q.len(), 3);
+    fn log_coarse_build_statements() {
+        let q = build_log_coarse(7, Clock::Packet, 1_000, 410_599);
+        assert_eq!(q.len(), 2);
         assert_eq!(
             q[0].params,
             vec![7.into(), 1.into(), 1_000.into(), 100.into()]
         );
-        assert!(q[1].sql.contains("FROM packets") && q[1].sql.contains("packet_ns"));
-        assert!(q[2].sql.contains("FROM logs") && q[2].sql.contains("log_ns"));
-        assert_eq!(build_coarse(7, Clock::Order, 1, 50).len(), 2);
+        assert!(q[1].sql.contains("FROM logs") && q[1].sql.contains("log_ns"));
+        // The order clock has a grid and no text logs.
+        assert_eq!(build_log_coarse(7, Clock::Order, 1, 50).len(), 1);
     }
 
     #[test]
     fn pre_counted_buckets_are_only_used_where_they_fit_whole() {
         let coarse = Some((1_000, 100));
         // Neither stored bucket lies wholly inside 1050..=1149: count directly.
-        let q = density(1, Clock::Receive, 1_050, 1_149, 1, coarse);
+        let q = log_density_stored(1, Clock::Receive, 1_050, 1_149, 1, coarse);
         assert!(q.iter().all(|q| !q.sql.contains("FROM coarse")));
         // 1050..=1449 holds buckets 1..=3 whole (1100..=1399), plus two ends.
-        let q = density(1, Clock::Order, 1_050, 1_449, 2, coarse);
+        let q = log_density_stored(1, Clock::Packet, 1_050, 1_449, 2, coarse);
         assert_eq!(q.len(), 3);
         assert_eq!(
             (&q[0].params[5], &q[0].params[6]),
@@ -1363,7 +1034,7 @@ mod tests {
             (&Param::Int(1_400), &Param::Int(1_449))
         );
         // Extremes fall back to counting directly instead of overflowing.
-        let q = density(1, Clock::Order, i64::MIN, i64::MAX, 400, Some((0, 1)));
+        let q = log_density_stored(1, Clock::Receive, i64::MIN, i64::MAX, 400, Some((0, 1)));
         assert!(!q.is_empty());
     }
 }

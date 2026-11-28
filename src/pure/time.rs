@@ -130,6 +130,80 @@ pub fn format_iso(ns: i64) -> String {
     )
 }
 
+/// The millisecond of the Julian day that SQLite's
+/// `strftime(…, ns / 1000000000.0, 'unixepoch')` shows for `ns`, worked out
+/// in doubles as SQLite does: the seconds as a double, times 1000, plus the
+/// Julian day of 1970 in milliseconds, rounded half up. `None` where SQLite
+/// gives null, which no `i64` reaches. It never goes down as `ns` goes up,
+/// and the texts SQLite makes from it compare as it does.
+pub fn sqlite_julian_ms(ns: i64) -> Option<i64> {
+    let seconds = ns as f64 / 1_000_000_000.0;
+    let r = seconds * 1000.0 + 210_866_760_000_000.0;
+    if !(0.0..464_269_060_800_000.0).contains(&r) {
+        return None;
+    }
+    let jd = (r + 0.5) as i64;
+    (0..=464_269_060_799_999).contains(&jd).then_some(jd)
+}
+
+/// The text SQLite's `strftime('%Y-%m-%dT%H:%M:%f', ns / 1000000000.0,
+/// 'unixepoch')` gives, byte for byte: the date from the Julian day by
+/// SQLite's own arithmetic, and the time of day to the millisecond (so an
+/// instant within half a millisecond of the next shows the next).
+pub fn sqlite_time_text(ns: i64) -> Option<String> {
+    let jd = sqlite_julian_ms(ns)?;
+    // As SQLite's computeYMD.
+    let z = ((jd + 43_200_000) / 86_400_000) as i32;
+    let alpha = ((f64::from(z) + 32_044.75) / 36_524.25) as i32 - 52;
+    let a = z + 1 + alpha - ((alpha + 100) / 4) + 25;
+    let b = a + 1524;
+    let c = ((f64::from(b) - 122.1) / 365.25) as i32;
+    let d = (36_525 * (c & 32_767)) / 100;
+    let e = (f64::from(b - d) / 30.6001) as i32;
+    let x1 = (30.6001 * f64::from(e)) as i32;
+    let day = b - d - x1;
+    let month = if e < 14 { e - 1 } else { e - 13 };
+    let year = if month > 2 { c - 4716 } else { c - 4715 };
+    // As SQLite's computeHMS, the seconds printed to three places.
+    let day_ms = ((jd + 43_200_000) % 86_400_000) as i32;
+    let ms = day_ms % 60_000;
+    let minutes = day_ms / 60_000;
+    Some(format!(
+        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}.{:03}",
+        minutes / 60,
+        minutes % 60,
+        ms / 1000,
+        ms % 1000
+    ))
+}
+
+/// The least `ns` whose [`sqlite_time_text`] is above `text` (or at least
+/// it, if not `strict`), compared as bytes; `None` if none is. The text
+/// never goes down as `ns` goes up, so this is a binary search.
+pub fn least_ns_with_text_above(text: &[u8], strict: bool) -> Option<i64> {
+    let above = |ns: i64| {
+        let t = sqlite_time_text(ns).unwrap_or_default();
+        if strict {
+            t.as_bytes() > text
+        } else {
+            t.as_bytes() >= text
+        }
+    };
+    if !above(i64::MAX) {
+        return None;
+    }
+    let (mut lo, mut hi) = (i64::MIN, i64::MAX);
+    while lo < hi {
+        let mid = ((i128::from(lo) + i128::from(hi)) >> 1) as i64;
+        if above(mid) {
+            hi = mid;
+        } else {
+            lo = mid + 1;
+        }
+    }
+    Some(lo)
+}
+
 fn parse_two_digits(bytes: &[u8]) -> Option<u32> {
     let [a, b] = *bytes else {
         return None;

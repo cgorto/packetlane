@@ -201,6 +201,89 @@ fn the_read_only_store_cannot_be_made_to_write() {
     assert!(reader.query_user(endless, 10).is_err());
 }
 
+/// `query` and `check` piped into a reader that stops early (as `head`
+/// does) end quietly: no panic, nothing on standard error, status 0.
+#[test]
+fn output_into_a_closed_pipe_ends_quietly() {
+    use std::process::{Command, Stdio};
+    let scratch = Scratch::new();
+    let db = scratch.0.join("store.db");
+    drop(Store::open(&db).unwrap());
+    let packets = demo_run(60)
+        .into_iter()
+        .find(|f| f.rel.ends_with(".bin"))
+        .unwrap();
+    let file = scratch.0.join("one.bin");
+    fs::write(&file, &packets.bytes).unwrap();
+    let db_arg = db.to_string_lossy().into_owned();
+    let file_arg = file.to_string_lossy().into_owned();
+    let many = "with recursive c(x) as (select 1 union all select x + 1 from c limit 90000)
+                select x, 'a line long enough to fill a pipe quickly' from c";
+    let mut check = vec!["check"];
+    check.extend(std::iter::repeat_n(file_arg.as_str(), 3_000));
+    for args in [vec!["query", "--db", &db_arg, many], check] {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_packetlane"))
+            .args(&args)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut stdout = child.stdout.take().unwrap();
+        let mut first = [0u8; 100];
+        stdout.read_exact(&mut first).unwrap();
+        drop(stdout);
+        let out = child.wait_with_output().unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            out.status.success(),
+            "{}: {:?} {stderr}",
+            args[0],
+            out.status
+        );
+        assert!(stderr.is_empty(), "{}: {stderr}", args[0]);
+    }
+}
+
+/// A store made by a build with another schema is refused for reading as
+/// for writing, by `query` and `serve` alike, with the same words, and
+/// `serve` does not word it as a port it could not listen on.
+#[test]
+fn a_store_of_another_schema_is_refused_for_reading_too() {
+    let scratch = Scratch::new();
+    let db = scratch.0.join("store.db");
+    drop(Store::open(&db).unwrap());
+    let old = packetlane::pure::sql::SCHEMA_VERSION - 1;
+    rusqlite::Connection::open(&db)
+        .unwrap()
+        .pragma_update(None, "user_version", old)
+        .unwrap();
+    let message = match Store::open(&db) {
+        Err(e) => e.to_string(),
+        Ok(_) => panic!("a store of schema {old} was opened for writing"),
+    };
+    assert!(message.contains(&format!("schema {old}")), "{message}");
+    match Store::open_read_only(&db, Duration::from_secs(5)) {
+        Err(e) => assert_eq!(e.to_string(), message),
+        Ok(_) => panic!("a store of schema {old} was opened for reading"),
+    }
+    let bin = env!("CARGO_BIN_EXE_packetlane");
+    let db_arg = db.to_string_lossy().into_owned();
+    let root = scratch.0.to_string_lossy().into_owned();
+    for args in [
+        vec!["query", "--db", &db_arg, "select count(*) from runs"],
+        vec!["serve", "--db", &db_arg, "--root", &root, "--port", "0"],
+    ] {
+        let out = std::process::Command::new(bin)
+            .args(&args)
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success(), "{args:?}");
+        assert!(stderr.contains(&message), "{args:?}: {stderr}");
+        assert!(!stderr.contains("listen"), "{args:?}: {stderr}");
+    }
+}
+
 fn http(port: u16, request: &str) -> (u16, String) {
     let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
     stream.write_all(request.as_bytes()).unwrap();
@@ -631,6 +714,8 @@ fn pre_counted_and_direct_density_agree() {
             .map(|r| r[2].int().unwrap())
             .sum()
     };
+    // Text log entries: packets are counted from their segments.
+    let mut counted = 0;
     for clock in [Clock::Receive, Clock::Packet] {
         let meta = reader.query(&sql::coarse_meta(1, clock), 1).unwrap();
         let coarse = Some((
@@ -644,11 +729,13 @@ fn pre_counted_and_direct_density_agree() {
             (t0 + 10_000_000_001, t0 + 10_030_000_000, 1),
             (t0 + 20_000_000_000, t0 + 20_000_000_000, 5),
         ] {
-            let with = total(sql::density(1, clock, from, to, buckets, coarse));
-            let without = total(sql::density(1, clock, from, to, buckets, None));
+            let with = total(sql::log_density_stored(1, clock, from, to, buckets, coarse));
+            let without = total(sql::log_density_stored(1, clock, from, to, buckets, None));
             assert_eq!(with, without, "{clock:?} {from}..{to} in {buckets}");
+            counted += without;
         }
     }
+    assert!(counted > 0);
 }
 
 #[test]
