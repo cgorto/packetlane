@@ -168,14 +168,15 @@ CREATE VIEW file_view AS
 /// (see `shell::vtab`), so the constraints a query puts on them, and the
 /// order it asks for, reach the table and nothing is joined that SQLite
 /// could put first: the rows are those of the views that joined `runs`,
-/// `files`, `lanes` and `packets`.
+/// `files`, `lanes` and `packets`. The times as text are made by the
+/// tables as `strftime('%Y-%m-%dT%H:%M:%f', ns / 1000000000.0, 'unixepoch')`
+/// made them, byte for byte, and have no type, as that expression had none.
 pub const VIEWS: [(&str, &str); 2] = [("value_view", VALUE_VIEW), ("packet_view", PACKET_VIEW)];
 
 pub const VALUE_VIEW: &str = "CREATE VIEW value_view AS
   SELECT v.packet_id AS id, v.pl_run AS run, v.pl_source AS source, v.pl_file AS file,
          v.pl_apid AS apid, v.packet, v.field, v.num AS value, v.text,
-         strftime('%Y-%m-%dT%H:%M:%f', v.pl_receive_ns / 1000000000.0, 'unixepoch') AS receive_time,
-         strftime('%Y-%m-%dT%H:%M:%f', v.pl_packet_ns / 1000000000.0, 'unixepoch') AS packet_time,
+         v.pl_receive_time AS receive_time, v.pl_packet_time AS packet_time,
          v.pl_idx AS idx, v.pl_receive_ns AS receive_ns, v.pl_packet_ns AS packet_ns
   FROM field_values v";
 
@@ -183,8 +184,7 @@ pub const PACKET_VIEW: &str = "CREATE VIEW packet_view AS
   SELECT p.id, p.pl_run AS run, p.pl_source AS source, p.pl_file AS file, p.apid,
          CASE p.ptype WHEN 0 THEN 'tm' WHEN 1 THEN 'tc' END AS type,
          p.seq, p.length,
-         strftime('%Y-%m-%dT%H:%M:%f', p.receive_ns / 1000000000.0, 'unixepoch') AS receive_time,
-         strftime('%Y-%m-%dT%H:%M:%f', p.packet_ns / 1000000000.0, 'unixepoch') AS packet_time,
+         p.pl_receive_time AS receive_time, p.pl_packet_time AS packet_time,
          p.label, p.idx, p.offset, p.ptype, p.receive_ns, p.packet_ns
   FROM packets p";
 

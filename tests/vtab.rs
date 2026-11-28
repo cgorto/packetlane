@@ -1405,3 +1405,167 @@ fn views_of_an_earlier_build_are_shadowed_when_reading() {
             == Cell::Int(0)
     );
 }
+
+/// The tables' times as text are SQLite's own `strftime`, byte for byte,
+/// for any instant: random ones over the whole range, every millisecond of
+/// a minute, the instants either side of half a millisecond, before 1970,
+/// the ends of the range. And the least instant above a text is the one.
+#[test]
+fn times_as_text_are_sqlites() {
+    use packetlane::pure::time::{least_ns_with_text_above, sqlite_time_text};
+    let conn = rusqlite::Connection::open_in_memory().unwrap();
+    let mut stmt = conn
+        .prepare("SELECT strftime('%Y-%m-%dT%H:%M:%f', ?1 / 1000000000.0, 'unixepoch')")
+        .unwrap();
+    let mut sqlite = |ns: i64| -> Option<String> { stmt.query_row([ns], |r| r.get(0)).unwrap() };
+    let mut instants: Vec<i64> = vec![i64::MIN, i64::MIN + 1, -1, 0, 1, i64::MAX - 1, i64::MAX];
+    let mut x: u64 = 0x9E37_79B9_7F4A_7C15;
+    let mut next = || {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        x
+    };
+    for _ in 0..100_000 {
+        instants.push(next() as i64);
+    }
+    for _ in 0..100_000 {
+        // Around today, where the double has the least to spare.
+        instants.push(T0 + (next() % 4_000_000_000_000_000) as i64 - 2_000_000_000_000_000);
+    }
+    for base in [
+        T0,
+        -86_400_000_000_123,
+        951_782_400_000_000_000,
+        4_102_444_799_999_000_000,
+    ] {
+        for k in 0..60_000i64 {
+            instants.push(base + k * 1_000_000);
+        }
+        for k in 0..2_000i64 {
+            let at = base + k * 1_000_000;
+            for d in [
+                -500_001, -500_000, -499_999, -1, 1, 499_999, 500_000, 500_001,
+            ] {
+                instants.push(at + d);
+            }
+        }
+    }
+    for &ns in &instants {
+        assert_eq!(sqlite_time_text(ns), sqlite(ns), "{ns}");
+    }
+    for &ns in instants.iter().step_by(997) {
+        let text = sqlite_time_text(ns).unwrap();
+        for strict in [false, true] {
+            let at = least_ns_with_text_above(text.as_bytes(), strict).unwrap();
+            let shown = sqlite(at).unwrap();
+            assert!(
+                if strict { shown > text } else { shown >= text },
+                "{text} {at}"
+            );
+            if at > i64::MIN {
+                let before = sqlite(at - 1).unwrap();
+                assert!(
+                    if strict {
+                        before <= text
+                    } else {
+                        before < text
+                    },
+                    "{text} {at}"
+                );
+            }
+        }
+    }
+    assert_eq!(least_ns_with_text_above(b"9999", false), None);
+    assert_eq!(least_ns_with_text_above(b"", false), Some(i64::MIN));
+}
+
+/// Thousands of packets in one millisecond of receive time, at times that
+/// go up and down within it, more than a reader holds: ordered by the time
+/// as text (as the views show it) they come by id within the millisecond,
+/// either way, as SQLite's sort gave them; and ranges of that text are
+/// what SQLite's comparisons give.
+#[test]
+fn many_packets_in_one_millisecond_order_by_id() {
+    let s = Scratch::new();
+    s.write("t/packetlane.toml", KEPT_CONFIG.as_bytes());
+    let mut log = cosmos4_header(true, "kept", "bench");
+    for i in 0..9_000u32 {
+        // Within one millisecond for the first 8,500, at times in no order.
+        let r = if i < 8_500 {
+            T0 + 400_000 + i64::from((i * 7_919) % 99_991)
+        } else {
+            T0 + i64::from(i) * 1_000_000
+        };
+        log.extend(kept_entry(16, i, r, r - i64::from(i % 3)));
+    }
+    s.write("t/bench/same.bin", &log);
+    s.ingest("t");
+    let reader = s.reader();
+    for order in [
+        "receive_time DESC",
+        "receive_time",
+        "receive_time DESC, id DESC",
+        "receive_time, id DESC",
+        "receive_time DESC, id",
+    ] {
+        let sql = format!("SELECT id, receive_ns, receive_time FROM {{PV}} ORDER BY {order}");
+        assert_eq!(compare(&reader, &sql), 9_000, "{sql}");
+        compare(&reader, &format!("{sql} LIMIT 5000"));
+        let values = format!("SELECT id, field, value FROM {{VV}} ORDER BY {order} LIMIT 9000");
+        compare(&reader, &values);
+    }
+    for filter in [
+        "receive_time = '2026-01-01T00:00:00.000'",
+        "receive_time = '2026-01-01T00:00:00.001'",
+        "receive_time > '2026-01-01T00:00:00.000'",
+        "receive_time >= '2026-01-01T00:00:00.001'",
+        "receive_time < '2026-01-01T00:00:00.001'",
+        "receive_time <= '2026-01-01T00:00:00.001'",
+        "receive_time BETWEEN '2026-01-01T00:00:08.6' AND '2026-01-01T00:00:08.7'",
+        "receive_time > '2026-01-01T00:00:08.6Z'",
+        "receive_time < '2026'",
+        "receive_time > '2026'",
+        "receive_time >= ''",
+        "receive_time < x'ff'",
+        "receive_time = 5",
+        "packet_time = '2026-01-01T00:00:00.001'",
+    ] {
+        for view in ["{PV}", "{VV}"] {
+            compare(
+                &reader,
+                &format!("SELECT id, receive_time FROM {view} WHERE {filter} ORDER BY id"),
+            );
+        }
+    }
+    // The text order and ranges are the table's own: nothing sorted, and
+    // the text is a constraint the table takes ("x").
+    for (sql, wants) in [
+        // Receive time (1), descending (4), with records (16), as text (32).
+        (
+            "SELECT * FROM packet_view ORDER BY receive_time DESC LIMIT 100",
+            "INDEX 53:",
+        ),
+        (
+            "SELECT * FROM packet_view ORDER BY receive_time LIMIT 100",
+            "INDEX 49:",
+        ),
+        // By time (16), packet time (32), descending (64), as text (256).
+        (
+            "SELECT * FROM value_view ORDER BY packet_time DESC LIMIT 100",
+            "INDEX 368:",
+        ),
+        (
+            "SELECT * FROM packet_view WHERE receive_time > '2026-01-01T00:00:08' ORDER BY id",
+            "x>",
+        ),
+        (
+            "SELECT * FROM value_view WHERE packet_time <= '2026-01-01T00:00:08' ORDER BY id",
+            "yl",
+        ),
+    ] {
+        let steps = plan(&reader, sql);
+        let sorted = steps.contains("TEMP B-TREE") && wants.starts_with("INDEX");
+        assert!(!sorted && steps.contains(wants), "{sql}\n{steps}");
+    }
+}

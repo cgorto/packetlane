@@ -14,9 +14,14 @@
 //! the run's folder (`pl_run`), the file's path within it (`pl_file`) and
 //! the lane's source (`pl_source`); `field_values` also has its packet's
 //! APID, index and times (`pl_apid`, `pl_idx`, `pl_receive_ns`,
-//! `pl_packet_ns`). Each view reads one table, so that what a query asks of
-//! the view (a run, a source, an order) reaches the table, and no other
-//! table can be put before it. The run, path and source come from the list
+//! `pl_packet_ns`). Both carry the times as the views show them, as text
+//! (`pl_receive_time`, `pl_packet_time`), made byte for byte as SQLite's
+//! `strftime` made them (see `pure::time::sqlite_time_text`), with no type
+//! as the expressions had none; a range of that text is a range of
+//! instants, found by binary search, since the text never goes down as
+//! the instant goes up. Each view reads one table, so that what a query
+//! asks of the view (a run, a source, an order) reaches the table, and no
+//! other table can be put before it. The run, path and source come from the list
 //! of segments (below); a value's packet columns from its packet record.
 //!
 //! # Which segments
@@ -55,7 +60,11 @@
 //! nulls. Rows read in time order fetch their packet record only for a
 //! column that needs it. An order is claimed only when it is the one
 //! produced across all segments: id ascending or descending, or a time
-//! clock either way followed by id either way.
+//! clock either way followed by id either way. Or a time as text either way, followed by id either way:
+//! the same merge, with the packets of one millisecond (as the text shows
+//! it) put in order of id, ascending unless asked otherwise, as SQLite's
+//! own sort gave them; a millisecond holding more packets than a reader
+//! holds is read again, each time for the next part of it in order.
 //!
 //! `field_values` is read in packet order from the segments' values
 //! sections: a range of packets found by binary search, segments without
@@ -118,6 +127,7 @@ use crate::pure::segment::{
     number_key,
 };
 use crate::pure::sql::{self, Clock};
+use crate::pure::time;
 use crate::shell::segment::Segment;
 
 type VResult<T> = rusqlite::Result<T>;
@@ -663,16 +673,27 @@ impl<const N: usize> Records<N> {
     }
 }
 
+/// A key of a fixed-width record.
+type Key<const N: usize> = fn(&[u8; N]) -> u64;
+
 /// Records of a sorted section read through [`Records`], with each run of
 /// records of equal key handed out in the other order than the reader
 /// reads them, if asked: last to first within the run when reading first
 /// to last, and the other way. A run of up to `cap` records is held; a
 /// longer one is read again, the other way, by a second reader over just
 /// its range, so memory stays the same however long a run is.
+///
+/// Or, if asked, each run is handed out in order of another key that no
+/// two of its records share, either way: a run of up to `cap` records is
+/// held and put in order; a longer one is read again whole, as often as it
+/// takes, each time handing out in order the `cap` records next beyond the
+/// last handed out, so memory stays the same here too.
 struct TieReader<const N: usize> {
     reader: Records<N>,
     reverse: bool,
     key: fn(&[u8; N]) -> u64,
+    /// The key each run is put in order of, and whether descending.
+    by: Option<(Key<N>, bool)>,
     cap: usize,
     /// The run being handed out, last record first.
     run: Vec<[u8; N]>,
@@ -681,6 +702,10 @@ struct TieReader<const N: usize> {
     peeked: Option<([u8; N], u64)>,
     /// A run too long to hold, read the other way.
     long: Option<Records<N>>,
+    /// A run too long to hold, put in order a part at a time.
+    passes: Option<Passes<N>>,
+    /// When the statement's time is up, for the passes.
+    deadline: Option<Instant>,
 }
 
 impl<const N: usize> TieReader<N> {
@@ -689,21 +714,38 @@ impl<const N: usize> TieReader<N> {
             reader,
             reverse,
             key,
+            by: None,
             cap: cap.max(1),
             run: Vec::new(),
             peeked: None,
             long: None,
+            passes: None,
+            deadline: None,
         }
     }
 
+    /// Hands each run out in order of `by`, descending if `desc`, rather
+    /// than as read or turned round.
+    fn sorted_by(mut self, by: fn(&[u8; N]) -> u64, desc: bool, deadline: Option<Instant>) -> Self {
+        self.by = Some((by, desc));
+        self.deadline = deadline;
+        self
+    }
+
     fn read(&mut self) -> VResult<Option<[u8; N]>> {
-        if !self.reverse {
+        if !self.reverse && self.by.is_none() {
             return self.reader.read();
         }
         if let Some(long) = &mut self.long {
             match long.read()? {
                 Some(r) => return Ok(Some(r)),
                 None => self.long = None,
+            }
+        }
+        if let Some(passes) = &mut self.passes {
+            match passes.next()? {
+                Some(r) => return Ok(Some(r)),
+                None => self.passes = None,
             }
         }
         if let Some(r) = self.run.pop() {
@@ -735,19 +777,111 @@ impl<const N: usize> TieReader<N> {
             }
         };
         if held {
+            if let Some((by, desc)) = self.by {
+                // Handed out from the end.
+                if desc {
+                    self.run.sort_unstable_by_key(by);
+                } else {
+                    self.run.sort_unstable_by_key(|r| Reverse(by(r)));
+                }
+            }
             return Ok(self.run.pop());
         }
         self.run.clear();
         let opened = Arc::clone(&self.reader.opened);
         let buffer = self.reader.cap;
-        let mut long = if self.reader.back {
-            Records::new(opened, to, from, buffer)
+        let (lo, hi) = if self.reader.back {
+            (to, from)
         } else {
-            Records::back(opened, from, to, buffer)
+            (from, to)
+        };
+        if let Some((by, desc)) = self.by {
+            let mut passes = Passes {
+                opened,
+                lo,
+                hi,
+                buffer,
+                by,
+                desc,
+                cap: self.cap,
+                last: None,
+                batch: Vec::new(),
+                done: false,
+                deadline: self.deadline,
+            };
+            let first = passes.next()?;
+            self.passes = Some(passes);
+            return Ok(first);
+        }
+        let mut long = if self.reader.back {
+            Records::new(opened, lo, hi, buffer)
+        } else {
+            Records::back(opened, lo, hi, buffer)
         };
         let first = long.read()?;
         self.long = Some(long);
         Ok(first)
+    }
+}
+
+/// A run of records too long to hold, handed out in order of a key no two
+/// of them share: each pass reads the run whole and keeps the `cap`
+/// records next beyond the last handed out.
+struct Passes<const N: usize> {
+    opened: Arc<Opened>,
+    /// The run, in bytes.
+    lo: u64,
+    hi: u64,
+    buffer: usize,
+    by: fn(&[u8; N]) -> u64,
+    desc: bool,
+    cap: usize,
+    /// The last key handed out, as ordered (turned round if descending).
+    last: Option<u64>,
+    /// This pass's records, last first.
+    batch: Vec<[u8; N]>,
+    done: bool,
+    deadline: Option<Instant>,
+}
+
+impl<const N: usize> Passes<N> {
+    fn next(&mut self) -> VResult<Option<[u8; N]>> {
+        if let Some(r) = self.batch.pop() {
+            return Ok(Some(r));
+        }
+        if self.done {
+            return Ok(None);
+        }
+        // The `cap` records nearest beyond the last handed out.
+        let mut nearest: BinaryHeap<(u64, [u8; N])> = BinaryHeap::with_capacity(self.cap + 1);
+        let mut reader = Records::<N>::new(Arc::clone(&self.opened), self.lo, self.hi, self.buffer);
+        let mut ticks = 0u32;
+        while let Some(r) = reader.read()? {
+            ticks = ticks.wrapping_add(1);
+            if ticks.is_multiple_of(TICK) && self.deadline.is_some_and(|d| Instant::now() > d) {
+                return Err(fail(
+                    "Statement took longer than the time limit; narrow it down",
+                ));
+            }
+            let k = (self.by)(&r);
+            let k = if self.desc { !k } else { k };
+            if self.last.is_some_and(|l| k <= l) {
+                continue;
+            }
+            nearest.push((k, r));
+            if nearest.len() > self.cap {
+                nearest.pop();
+            }
+        }
+        let mut batch = nearest.into_sorted_vec();
+        let Some(&(last, _)) = batch.last() else {
+            self.done = true;
+            return Ok(None);
+        };
+        self.last = Some(last);
+        batch.reverse();
+        self.batch = batch.into_iter().map(|(_, r)| r).collect();
+        Ok(self.batch.pop())
     }
 }
 
@@ -858,6 +992,48 @@ impl Range {
                 None => self.empty = true,
             },
             Op::Le => self.hi = self.hi.min(hi),
+        }
+        if self.lo > self.hi {
+            self.empty = true;
+        }
+    }
+
+    /// Narrows a range of instants by a constraint on their text as SQLite
+    /// shows it (see [`time::sqlite_time_text`]), compared as bytes: the
+    /// text never goes down as the instant goes up, so the instants whose
+    /// text is above (or below) one are those above (or below) one instant.
+    /// A value that is not a text narrows nothing: a text is above every
+    /// number, and the column has no affinity to make it one.
+    fn narrow_text(&mut self, op: Op, v: ValueRef<'_>) {
+        let text = match v {
+            ValueRef::Null => {
+                self.empty = true;
+                return;
+            }
+            ValueRef::Text(t) => t,
+            _ => return,
+        };
+        self.bounded = true;
+        let above = |strict| time::least_ns_with_text_above(text, strict);
+        let from = |strict: bool, lo: &mut i64, empty: &mut bool| match above(strict) {
+            Some(n) => *lo = (*lo).max(n),
+            None => *empty = true,
+        };
+        let below = |strict: bool, hi: &mut i64, empty: &mut bool| match above(!strict) {
+            // The first instant at or above the text, or above it.
+            Some(i64::MIN) => *empty = true,
+            Some(n) => *hi = (*hi).min(n - 1),
+            None => {}
+        };
+        match op {
+            Op::Gt => from(true, &mut self.lo, &mut self.empty),
+            Op::Ge => from(false, &mut self.lo, &mut self.empty),
+            Op::Lt => below(true, &mut self.hi, &mut self.empty),
+            Op::Le => below(false, &mut self.hi, &mut self.empty),
+            Op::Eq => {
+                from(false, &mut self.lo, &mut self.empty);
+                below(false, &mut self.hi, &mut self.empty);
+            }
         }
         if self.lo > self.hi {
             self.empty = true;
@@ -1142,6 +1318,11 @@ const P_LABEL: c_int = 12;
 const P_RUN: c_int = 13;
 const P_REL: c_int = 14;
 const P_SOURCE: c_int = 15;
+// Hidden: the times as `packet_view` shows them, as SQLite's `strftime`
+// would make them (see [`time::sqlite_time_text`]), with no type, as the
+// view's expressions had none.
+const P_RECEIVE_TEXT: c_int = 16;
+const P_PACKET_TEXT: c_int = 17;
 
 /// How a `packets` plan reads, kept in its plan number: in id order or in
 /// order of a time clock (and then id), which way, and whether rows need
@@ -1155,6 +1336,9 @@ struct Access {
     /// descending.
     ties_desc: bool,
     records: bool,
+    /// For a time order, whether by the time as text: packets of one
+    /// millisecond by id.
+    text: bool,
 }
 
 impl Access {
@@ -1167,6 +1351,7 @@ impl Access {
         by | c_int::from(self.desc) << 2
             | c_int::from(self.ties_desc) << 3
             | c_int::from(self.records) << 4
+            | c_int::from(self.text) << 5
     }
 
     fn decode(n: c_int) -> Access {
@@ -1179,6 +1364,7 @@ impl Access {
             desc: n & 4 != 0,
             ties_desc: n & 8 != 0,
             records: n & 16 != 0,
+            text: n & 32 != 0,
         }
     }
 }
@@ -1201,6 +1387,8 @@ fn packet_letter(column: c_int, op: Op, binary: impl Fn() -> bool) -> Option<cha
         P_RUN if op == Op::Eq && binary() => 'R',
         P_REL if op == Op::Eq && binary() => 'F',
         P_SOURCE if op == Op::Eq && binary() => 'S',
+        P_RECEIVE_TEXT if binary() => 'x',
+        P_PACKET_TEXT if binary() => 'y',
         _ => return None,
     })
 }
@@ -1288,7 +1476,8 @@ unsafe impl<'vtab> VTab<'vtab> for PacketsTab {
                       lane_id INTEGER NOT NULL, idx INTEGER NOT NULL, offset INTEGER NOT NULL,
                       length INTEGER NOT NULL, receive_ns INTEGER, packet_ns INTEGER,
                       apid INTEGER, ptype INTEGER, seq INTEGER, sum INTEGER NOT NULL, label TEXT,
-                      pl_run TEXT HIDDEN, pl_file TEXT HIDDEN, pl_source TEXT HIDDEN)",
+                      pl_run TEXT HIDDEN, pl_file TEXT HIDDEN, pl_source TEXT HIDDEN,
+                      pl_receive_time HIDDEN, pl_packet_time HIDDEN)",
                 ),
                 PacketsTab {
                     base: sqlite3_vtab::default(),
@@ -1369,8 +1558,8 @@ unsafe impl<'vtab> VTab<'vtab> for PacketsTab {
                     }
                     'a' => out_part /= (stats.lanes / stats.sources).max(1.0),
                     't' => out_part *= 0.5,
-                    'r' | 'p' => {
-                        let c = usize::from(column == 'p');
+                    'r' | 'p' | 'x' | 'y' => {
+                        let c = usize::from(matches!(column, 'p' | 'y'));
                         let part = if op == Op::Eq { 1e-6 } else { 0.25 };
                         time_part[c] *= part;
                         out_part *= part;
@@ -1391,7 +1580,7 @@ unsafe impl<'vtab> VTab<'vtab> for PacketsTab {
             let needs = |free: &[c_int]| used & !mask(free) != 0;
             let free = [P_ID, P_FILE, P_IDX, P_RUN, P_REL];
             let lanes = taken.iter().any(|t| matches!(t.1, 'l' | 'S' | 'a' | 't'));
-            let filtered = lanes || taken.iter().any(|t| matches!(t.1, 'r' | 'p'));
+            let filtered = lanes || taken.iter().any(|t| matches!(t.1, 'r' | 'p' | 'x' | 'y'));
             let asked: Vec<(c_int, bool)> = info
                 .order_bys()
                 .map(|o| (o.column(), o.is_order_by_desc()))
@@ -1405,17 +1594,39 @@ unsafe impl<'vtab> VTab<'vtab> for PacketsTab {
                 desc: by_id_order.is_some_and(|o| o.1),
                 ties_desc: false,
                 records: filtered || needs(&free),
+                text: false,
             };
             let mut cost = id_scan + if id_eq { segments.log2() + 1.0 } else { 0.0 };
             let mut ordered = by_id_order.is_some();
-            // In time order, when a range asks for it or the order does.
-            for (column, code, c) in [(P_RECEIVE, 'r', 0usize), (P_PACKET, 'p', 1usize)] {
+            // A plan that leaves an order asked for to be sorted afterwards is
+            // weighed at four times its cost.
+            let weigh = |cost: f64, ordered: bool| {
+                if !asked.is_empty() && !ordered {
+                    cost * 4.0
+                } else {
+                    cost
+                }
+            };
+            let mut best = weigh(cost, ordered);
+            // In time order, when a range asks for it or the order does: by
+            // the time as a number, or as the text SQLite shows it (then
+            // packets of one millisecond come by id, ascending unless an
+            // order by id says otherwise).
+            let clocks = [
+                (P_RECEIVE, P_RECEIVE_TEXT, 'r', 'x', 0usize),
+                (P_PACKET, P_PACKET_TEXT, 'p', 'y', 1usize),
+            ];
+            for (column, text_column, code, text_code, c) in clocks {
                 let (eq, s) = sides(&taken, code);
-                let bounded = eq || s > 0;
+                let (text_eq, text_s) = sides(&taken, text_code);
+                let bounded = eq || s > 0 || text_eq || text_s > 0;
                 let order = match asked.as_slice() {
-                    [(t, desc)] if *t == column => Some((*desc, *desc)),
-                    [(t, desc), (id, ties), ..] if *t == column && is_id(*id) => {
-                        Some((*desc, *ties))
+                    [(t, desc)] if *t == column => Some((*desc, *desc, false)),
+                    [(t, desc)] if *t == text_column => Some((*desc, false, true)),
+                    [(t, desc), (id, ties), ..]
+                        if (*t == column || *t == text_column) && is_id(*id) =>
+                    {
+                        Some((*desc, *ties, *t == text_column))
                     }
                     _ => None,
                 };
@@ -1423,15 +1634,18 @@ unsafe impl<'vtab> VTab<'vtab> for PacketsTab {
                     continue;
                 }
                 let scan = r.time_scan.get(c).copied().unwrap_or(n);
-                let records = needs(&[free.as_slice(), &[P_LANE, column]].concat());
+                let records = needs(&[free.as_slice(), &[P_LANE, column, text_column]].concat());
                 let here = scan * 1.2 + if records { out } else { 0.0 } + 1.0;
-                if here < cost || (order.is_some() && !ordered && here < cost * 4.0) {
-                    let (desc, ties_desc) = order.unwrap_or((false, false));
+                let weighed = weigh(here, order.is_some());
+                if weighed < best {
+                    best = weighed;
+                    let (desc, ties_desc, text) = order.unwrap_or((false, false, false));
                     access = Access {
                         clock: Some(c),
                         desc,
                         ties_desc,
                         records,
+                        text,
                     };
                     cost = here;
                     ordered = order.is_some();
@@ -1491,6 +1705,8 @@ impl PacketBounds {
             'l' => self.lanes.lane.narrow(v),
             'r' => self.times[0].narrow(op, v),
             'p' => self.times[1].narrow(op, v),
+            'x' => self.times[0].narrow_text(op, v),
+            'y' => self.times[1].narrow_text(op, v),
             'a' => self.lanes.apid.narrow(v),
             't' => self.lanes.ptype.narrow(v),
             'R' => self.segs.root(m, v),
@@ -1754,6 +1970,17 @@ fn time_key(b: &[u8; TIME_BYTES]) -> u64 {
     TimeRecord::decode(b).ns as u64
 }
 
+/// The millisecond SQLite shows a time-order record's time as: the key
+/// its ties share in an order by the time as text.
+fn time_ms_key(b: &[u8; TIME_BYTES]) -> u64 {
+    time::sqlite_julian_ms(TimeRecord::decode(b).ns).unwrap_or(0) as u64
+}
+
+/// A time-order record's packet index, unique within a segment.
+fn time_index(b: &[u8; TIME_BYTES]) -> u64 {
+    u64::from(TimeRecord::decode(b).index)
+}
+
 impl TimeSlot {
     /// The next record in the slot's order.
     fn take(&mut self) -> VResult<Option<TimeRecord>> {
@@ -1777,6 +2004,9 @@ struct TimeScan {
     clock: usize,
     desc: bool,
     ties_desc: bool,
+    /// Ordered by the time as SQLite shows it, to the millisecond, and
+    /// then id: packets of one millisecond by id, whatever their times.
+    text: bool,
     /// Packets without the time: first in an ascending order, last in a
     /// descending one; when nothing rules them out.
     untimed: Option<IdScan>,
@@ -1797,6 +2027,7 @@ impl TimeScan {
         c: usize,
         desc: bool,
         ties_desc: bool,
+        text: bool,
     ) -> VResult<TimeScan> {
         let m = Arc::clone(&reading.manifest);
         let which = if c == 0 {
@@ -1851,13 +2082,23 @@ impl TimeScan {
                 )
             };
             // Runs of one time are held up to the reader's buffer, and read
-            // again the other way past it.
-            let reverse = desc != ties_desc;
+            // again the other way past it; runs of one millisecond, for an
+            // order by the text, put in order of id.
+            let cap = buffer / TIME_BYTES;
+            let reader = if text {
+                TieReader::new(reader, false, time_ms_key, cap).sorted_by(
+                    time_index,
+                    ties_desc,
+                    reading.deadline,
+                )
+            } else {
+                TieReader::new(reader, desc != ties_desc, time_key, cap)
+            };
             slots.push(TimeSlot {
                 seg: at,
                 first: seg.first,
                 packets: seg.packets(),
-                reader: TieReader::new(reader, reverse, time_key, buffer / TIME_BYTES),
+                reader,
             });
         }
         let untimed = (!untimed.is_empty()).then(|| {
@@ -1869,13 +2110,20 @@ impl TimeScan {
             clock: c,
             desc,
             ties_desc,
+            text,
             untimed,
             slots,
             heap: BinaryHeap::new(),
             started: false,
         })
     }
+
     fn key(&self, ns: i64, id: i64) -> (i64, i64) {
+        let ns = if self.text {
+            time::sqlite_julian_ms(ns).unwrap_or(0)
+        } else {
+            ns
+        };
         // `!` reverses the order of an i64 without overflow.
         match (self.desc, self.ties_desc) {
             (false, false) => (ns, id),
@@ -2129,6 +2377,7 @@ impl PacketsCursor {
             c,
             access.desc,
             access.ties_desc,
+            access.text,
         )?));
         self.step()
     }
@@ -2186,6 +2435,17 @@ unsafe impl VTabCursor for PacketsCursor {
                             ctx.set_result(if c == 0 { p.receive_ns } else { p.packet_ns })
                         }
                     }
+                }
+                P_RECEIVE_TEXT | P_PACKET_TEXT => {
+                    let c = usize::from(i == P_PACKET_TEXT);
+                    let ns = match row.time {
+                        Some((clock, t)) if clock == c => Some(t),
+                        _ => {
+                            let p = self.record()?;
+                            if c == 0 { p.receive_ns } else { p.packet_ns }
+                        }
+                    };
+                    ctx.set_result(ns.and_then(time::sqlite_time_text))
                 }
                 P_RUN => ctx.set_result(self.reading.manifest.roots.get(&seg.run).map(|r| &**r)),
                 P_REL => ctx.set_result(&*seg.rel),
@@ -2247,6 +2507,10 @@ const V_APID: c_int = 9;
 const V_IDX: c_int = 10;
 const V_RECEIVE_NS: c_int = 11;
 const V_PACKET_NS: c_int = 12;
+// Hidden: its packet's times as `value_view` shows them (see
+// [`P_RECEIVE_TEXT`]).
+const V_RECEIVE_TEXT: c_int = 13;
+const V_PACKET_TEXT: c_int = 14;
 
 #[repr(C)]
 struct ValuesTab {
@@ -2279,7 +2543,8 @@ unsafe impl<'vtab> VTab<'vtab> for ValuesTab {
                       packet TEXT NOT NULL, field TEXT NOT NULL, num REAL, text TEXT,
                       pl_run TEXT HIDDEN, pl_file TEXT HIDDEN, pl_source TEXT HIDDEN,
                       pl_apid INTEGER HIDDEN, pl_idx INTEGER HIDDEN,
-                      pl_receive_ns INTEGER HIDDEN, pl_packet_ns INTEGER HIDDEN)",
+                      pl_receive_ns INTEGER HIDDEN, pl_packet_ns INTEGER HIDDEN,
+                      pl_receive_time HIDDEN, pl_packet_time HIDDEN)",
                 ),
                 ValuesTab {
                     base: sqlite3_vtab::default(),
@@ -2326,6 +2591,8 @@ unsafe impl<'vtab> VTab<'vtab> for ValuesTab {
                     V_APID if eq => 'a',
                     V_RECEIVE_NS => 'r',
                     V_PACKET_NS => 'p',
+                    V_RECEIVE_TEXT if binary() => 'x',
+                    V_PACKET_TEXT if binary() => 'y',
                     _ => continue,
                 };
                 taken.push((i, column, op));
@@ -2369,14 +2636,16 @@ unsafe impl<'vtab> VTab<'vtab> for ValuesTab {
                         out_part /= stats.sources;
                     }
                     'a' => out_part /= (stats.lanes / stats.sources).max(1.0),
-                    'r' | 'p' => out_part *= if op == Op::Eq { 1e-6 } else { 0.25 },
+                    'r' | 'p' | 'x' | 'y' => out_part *= if op == Op::Eq { 1e-6 } else { 0.25 },
                     _ => {}
                 }
             }
             let (num_eq, num_sides) = sides(&taken, 'n');
             // A value whose packet must be tested reads its record, from
             // the block read for the packet before when in packet order.
-            let tested = taken.iter().any(|t| matches!(t.1, 'S' | 'a' | 'r' | 'p'));
+            let tested = taken
+                .iter()
+                .any(|t| matches!(t.1, 'S' | 'a' | 'r' | 'p' | 'x' | 'y'));
             let scan = if id_eq {
                 // A binary search in a segment's values, then its few.
                 (values / segments).max(2.0).log2() + values / packets
@@ -2434,16 +2703,24 @@ unsafe impl<'vtab> VTab<'vtab> for ValuesTab {
             // In order of a time clock of the values' packets, either way,
             // then of packet id, either way: the packets in that order, each
             // with its values.
-            let time_column = |c: c_int| c == V_RECEIVE_NS || c == V_PACKET_NS;
+            let int_time = |c: c_int| c == V_RECEIVE_NS || c == V_PACKET_NS;
+            let text_time = |c: c_int| c == V_RECEIVE_TEXT || c == V_PACKET_TEXT;
             let by_time = match asked.as_slice() {
-                [(t, desc)] if time_column(*t) => Some((*t, *desc, *desc)),
-                [(t, desc), (V_PACKET_ID, ties)] if time_column(*t) => Some((*t, *desc, *ties)),
+                [(t, desc)] if int_time(*t) => Some((*t, *desc, *desc)),
+                // By the text, values of one millisecond by packet id.
+                [(t, desc)] if text_time(*t) => Some((*t, *desc, false)),
+                [(t, desc), (V_PACKET_ID, ties)] if int_time(*t) || text_time(*t) => {
+                    Some((*t, *desc, *ties))
+                }
                 _ => None,
             };
             if let Some((t, desc, ties)) = by_time.filter(|_| !id_eq) {
                 let mut plan = PLAN_BY_TIME;
-                if t == V_PACKET_NS {
+                if t == V_PACKET_NS || t == V_PACKET_TEXT {
                     plan |= PLAN_TIME_PACKET;
+                }
+                if text_time(t) {
+                    plan |= PLAN_TIME_TEXT;
                 }
                 if desc {
                     plan |= PLAN_TIME_DESC;
@@ -3003,6 +3280,7 @@ const PLAN_BY_TIME: c_int = 16;
 const PLAN_TIME_PACKET: c_int = 32;
 const PLAN_TIME_DESC: c_int = 64;
 const PLAN_TIME_TIES_DESC: c_int = 128;
+const PLAN_TIME_TEXT: c_int = 256;
 
 /// The kept values of one segment's packets taken in any order, through a
 /// window of records read around the last ones found: a packet near the
@@ -3439,7 +3717,8 @@ unsafe impl VTabCursor for ValuesCursor {
                 }
                 let c = usize::from(plan & PLAN_TIME_PACKET != 0);
                 let (desc, ties) = (plan & PLAN_TIME_DESC != 0, plan & PLAN_TIME_TIES_DESC != 0);
-                let packets = TimeScan::new(r, &with, &b.packets, c, desc, ties)?;
+                let text = plan & PLAN_TIME_TEXT != 0;
+                let packets = TimeScan::new(r, &with, &b.packets, c, desc, ties, text)?;
                 // The windows share the merge's buffers.
                 let cap = (MERGE_BUFFERS / VALUE_BYTES / with.len().max(1)).clamp(64, 1024);
                 ValueSource::ByTime(Box::new(ValuesByTime {
@@ -3544,6 +3823,14 @@ unsafe impl VTabCursor for ValuesCursor {
                 V_APID => ctx.set_result(self.packet(row)?.header.map(|h| i64::from(h.0))),
                 V_RECEIVE_NS => ctx.set_result(self.packet(row)?.receive_ns),
                 V_PACKET_NS => ctx.set_result(self.packet(row)?.packet_ns),
+                V_RECEIVE_TEXT => {
+                    let ns = self.packet(row)?.receive_ns;
+                    ctx.set_result(ns.and_then(time::sqlite_time_text))
+                }
+                V_PACKET_TEXT => {
+                    let ns = self.packet(row)?.packet_ns;
+                    ctx.set_result(ns.and_then(time::sqlite_time_text))
+                }
                 V_PACKET => ctx.set_result(name(0)?),
                 V_FIELD => ctx.set_result(name(1)?),
                 V_NUM => ctx.set_result(row.value.num),
