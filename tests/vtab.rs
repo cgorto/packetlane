@@ -1527,6 +1527,25 @@ fn many_packets_in_one_millisecond_order_by_id() {
         let values = format!("SELECT id, field, value FROM {{VV}} ORDER BY {order} LIMIT 9000");
         compare(&reader, &values);
     }
+    // A bound in nanoseconds within the millisecond, with the order by the
+    // text: the millisecond's packets come by id, not by time, so packets
+    // inside the bound follow some outside it.
+    for (bound, order) in [
+        ("receive_ns <= 1767225600000450000", "receive_time"),
+        ("receive_ns >= 1767225600000450000", "receive_time DESC"),
+        (
+            "receive_ns < 1767225600000450000",
+            "receive_time DESC, id DESC",
+        ),
+        ("receive_ns > 1767225600000450000", "receive_time, id DESC"),
+    ] {
+        for view in ["{PV}", "{VV}"] {
+            compare(
+                &reader,
+                &format!("SELECT id, receive_ns FROM {view} WHERE {bound} ORDER BY {order}"),
+            );
+        }
+    }
     for filter in [
         "receive_time = '2026-01-01T00:00:00.000'",
         "receive_time = '2026-01-01T00:00:00.001'",
