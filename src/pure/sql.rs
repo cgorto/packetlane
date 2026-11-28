@@ -625,12 +625,13 @@ pub const ALL_SEGMENTS: &str = "SELECT name FROM segments";
 pub const MANIFEST_SEGMENTS: &str = "SELECT s.file_id, s.name, s.first_packet, s.last_packet,
             s.receive_min, s.receive_max, s.packet_min, s.packet_max, f.run_id, f.rel
      FROM segments s JOIN files f ON f.id = s.file_id ORDER BY s.first_packet";
-/// What each segment holds of each lane, and the lane's source, APID and
-/// type (-1 for none). Columns: file id, lane id, how many packets, how
-/// many have a receive time, how many a packet time, source, APID, type.
-pub const MANIFEST_LANES: &str = "SELECT s.file_id, s.lane_id, s.count, s.receive_count,
-            s.packet_count, l.source, l.apid, l.ptype
-     FROM segment_lanes s JOIN lanes l ON l.id = s.lane_id";
+/// What each segment holds of each lane. Columns: file id, lane id, how
+/// many packets, how many have a receive time, how many a packet time.
+pub const MANIFEST_LANES: &str =
+    "SELECT file_id, lane_id, count, receive_count, packet_count FROM segment_lanes";
+/// Every lane's source, APID and type (-1 for none). Columns: id, source,
+/// APID, type.
+pub const MANIFEST_LANE_FACTS: &str = "SELECT id, source, apid, ptype FROM lanes";
 /// Every run's folder. Columns: id, root.
 pub const MANIFEST_RUNS: &str = "SELECT id, root FROM runs";
 /// How many numbers are kept, about, for the planner. Columns: count.

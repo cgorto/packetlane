@@ -291,10 +291,53 @@ struct Manifest {
     stats: Stats,
     /// Each run's folder, by run id.
     roots: HashMap<i64, Box<str>>,
-    /// Each lane a segment holds, by lane id.
-    lanes: HashMap<i64, LaneFacts>,
+    /// Every lane, by id.
+    lanes: LaneTable,
     /// The sources of those lanes, each once.
     sources: Vec<Box<str>>,
+}
+
+/// What the store says of each lane, by id: in a vector where the ids are
+/// dense, as rowids are, and in a map for any far beyond the others. The
+/// vector holds at most twice as many places as lanes, and a few thousand.
+#[derive(Default)]
+struct LaneTable {
+    dense: Vec<Option<LaneFacts>>,
+    sparse: HashMap<i64, LaneFacts>,
+    len: usize,
+}
+
+impl LaneTable {
+    fn get(&self, lane: i64) -> Option<&LaneFacts> {
+        match usize::try_from(lane).ok().and_then(|i| self.dense.get(i)) {
+            Some(slot) => slot.as_ref(),
+            None => self.sparse.get(&lane),
+        }
+    }
+
+    fn get_mut(&mut self, lane: i64) -> Option<&mut LaneFacts> {
+        match usize::try_from(lane).ok() {
+            Some(i) if i < self.dense.len() => self.dense.get_mut(i).and_then(|s| s.as_mut()),
+            _ => self.sparse.get_mut(&lane),
+        }
+    }
+
+    fn insert(&mut self, lane: i64, facts: LaneFacts) {
+        self.len += 1;
+        match usize::try_from(lane) {
+            Ok(i) if i < (self.len * 2).max(4096) => {
+                if i >= self.dense.len() {
+                    self.dense.resize(i + 1, None);
+                }
+                if let Some(slot) = self.dense.get_mut(i) {
+                    *slot = Some(facts);
+                }
+            }
+            _ => {
+                self.sparse.insert(lane, facts);
+            }
+        }
+    }
 }
 
 /// What the store says of a lane: its source (a place in
@@ -369,9 +412,35 @@ impl Manifest {
                 segs.push(seg);
             }
         }
-        let mut lanes: HashMap<i64, LaneFacts> = HashMap::new();
+        let mut lanes = LaneTable::default();
         let mut sources: Vec<Box<str>> = Vec::new();
-        let mut source_at: HashMap<String, u32> = HashMap::new();
+        {
+            let mut source_at: HashMap<String, u32> = HashMap::new();
+            let mut stmt = conn.prepare_cached(sql::MANIFEST_LANE_FACTS)?;
+            let mut rows = stmt.query([])?;
+            while let Some(r) = rows.next()? {
+                let source = r.get_ref(1)?.as_str()?;
+                let source = match source_at.get(source) {
+                    Some(&s) => s,
+                    None => {
+                        let s = u32::try_from(sources.len()).map_err(|_| "too many sources")?;
+                        source_at.insert(source.to_string(), s);
+                        sources.push(source.into());
+                        s
+                    }
+                };
+                lanes.insert(
+                    r.get(0)?,
+                    LaneFacts {
+                        source,
+                        apid: r.get(2)?,
+                        ptype: r.get(3)?,
+                        count: 0,
+                    },
+                );
+            }
+        }
+        let mut held = HashSet::new();
         let mut entries = 0f64;
         {
             let mut stmt = conn.prepare_cached(sql::MANIFEST_LANES)?;
@@ -388,29 +457,10 @@ impl Manifest {
                 seg.timed[0] += u64::try_from(receive).unwrap_or(0);
                 seg.timed[1] += u64::try_from(packet).unwrap_or(0);
                 entries += 1.0;
-                if let Some(facts) = lanes.get_mut(&lane) {
+                held.insert(lane);
+                if let Some(facts) = lanes.get_mut(lane) {
                     facts.count += count;
-                    continue;
                 }
-                let source = r.get_ref(5)?.as_str()?;
-                let source = match source_at.get(source) {
-                    Some(&s) => s,
-                    None => {
-                        let s = u32::try_from(sources.len()).map_err(|_| "too many sources")?;
-                        source_at.insert(source.to_string(), s);
-                        sources.push(source.into());
-                        s
-                    }
-                };
-                lanes.insert(
-                    lane,
-                    LaneFacts {
-                        source,
-                        apid: r.get(6)?,
-                        ptype: r.get(7)?,
-                        count,
-                    },
-                );
             }
         }
         for seg in &mut segs {
@@ -430,7 +480,7 @@ impl Manifest {
             .query_row([], |r| r.get(0))?;
         let packets: f64 = segs.iter().map(|s| s.packets() as f64).sum();
         let timed = |c: usize| segs.iter().map(|s| s.timed[c] as f64).sum::<f64>();
-        let lane_count = lanes.len().max(1) as f64;
+        let lane_count = held.len().max(1) as f64;
         let runs = segs.iter().map(|s| s.run).collect::<HashSet<_>>().len();
         let stats = Stats {
             packets,
@@ -475,7 +525,7 @@ impl Manifest {
 
     /// A lane's source, by name.
     fn source(&self, lane: i64) -> Option<&str> {
-        let facts = self.lanes.get(&lane)?;
+        let facts = self.lanes.get(lane)?;
         self.sources.get(facts.source as usize).map(|s| s.as_ref())
     }
 }
@@ -1229,7 +1279,7 @@ impl LaneFilter {
         if self.source.is_none() && self.apid.value.is_none() && self.ptype.value.is_none() {
             return true;
         }
-        match m.lanes.get(&lane) {
+        match m.lanes.get(lane) {
             Some(f) => {
                 self.source.is_none_or(|s| s == f.source)
                     && self.apid.holds(f.apid)
