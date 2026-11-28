@@ -170,22 +170,33 @@ Limits of working from counters alone are listed at the top of
   with the columns, types and meaning the tables of those names had, so
   the same SQL works and gives the same rows. A stock `sqlite3` opening
   the store sees every other table, but not these two, nor the views over
-  them. A range of ids or of receive or packet time, one file, one lane or
-  one packet's values reads only what it needs. A field with an order by
-  its number (the query builder's sort by value), or with a range of
-  numbers, reads that field's values in order of number from each
-  segment; a field alone skips the segments that have none of it but
-  reads the kept values of the others whole (400 ms for the three million
-  values of one field); anything else reads the segments from end to end.
-  Counting every packet or every value reads no record, but SQLite still
-  steps through each row: 180 ms for ten million packets, 40 ms for 2.2
-  million values (SQLite counted its own tables in 25 to 45 ms). What the
-  builder's statements cost, and what they cost at the commit before this
-  measurement (ebc1b5f), is in the table below. The rowids of
-  `field_values` are not the ones the old table gave (those were the order
-  rows were inserted in, kept nowhere now). A statement reads the segments
-  listed when it started; if one of them was replaced by an ingest
-  meanwhile, it is run once more.
+  them. Each also has hidden columns (named `pl_…`, not in `SELECT *`)
+  with what `packet_view` and `value_view` used to join other tables for:
+  the run's folder, the file's path, the lane's source, the times as text
+  (made byte for byte as SQLite's `strftime` made them) and, for a kept
+  value, its packet's APID, index and times. Each view reads one table,
+  so whatever a query asks of a view reaches the table: a run, a file, a
+  source, an APID or a type reads only the segments that hold it, a range
+  of time (as a number or as text) only the packets in it, and an order
+  by a time (as a number or as text, either way) or, for a field, by its
+  value is read in that order, so a limit stops it early. A range of time
+  holding at most 64 K packets is gathered from the segments' time orders
+  and handed out in id order, so the builder's time filters cost what the
+  range holds. Ordered by a time as text, packets of one millisecond come
+  by id, as SQLite's own sort gave them. A field alone skips the segments
+  that have none of it but reads the kept values of the others whole;
+  anything else reads the run's segments from end to end (a filter on the
+  label, on a value's text or with `∋` on the file, or a sort by the
+  sequence count, the index, the field, or by value with no field, reads
+  the whole run). Counting every packet or every value reads no record,
+  but SQLite still steps through each row: it has no way for a virtual
+  table to give a count, so a count costs what the rows are (measured
+  below). The rowids of `field_values` are not the ones the old table
+  gave (those were the order rows were inserted in, kept nowhere now). A
+  statement reads the segments listed when it started; if one of them was
+  replaced by an ingest meanwhile, it is run once more. A store last
+  written by an earlier build, opened only for reading, has its views
+  shadowed by temporary views of this build's form; the rows are the same.
 - A store made by an earlier build with a different layout is refused, and
   says so (this build's is layout 8): delete it, and its `.seg` folder,
   and ingest again. A segment written by a build with another segment
@@ -292,42 +303,67 @@ Limits of working from counters alone are listed at the top of
   `SQLITE_TMPDIR` or `TMPDIR`, else the system's.
 
 What the query builder's statements and a few others take, from start to
-end of `packetlane query` (the process alone takes about 4 ms), at
-ebc1b5f and now, on the long run (ten million packets, 1.1 million values
-of the field asked for) and the wide one (three million packets, three
-million values of the field `TEMP` in 300 packets), each alone in its
-store. Medians of five, the two numbers being two rounds, with a game
-running on the same machine. The same rows come back from both.
+end of `packetlane query` (the process alone takes 2 to 3 ms), at
+c5f645c and now, in stores that hold several runs, as stores usually do:
+the long run (ten million packets) with six small runs added after it
+("long"), one of those small runs in that store ("small", 2,700 to
+5,400 packets), the wide run (three million packets, six million kept
+values) with the long run's small files added as another run ("wide"),
+and the 200 files of 50,000 packets ("200 files", one run). Each build
+queried a store it had ingested itself; medians of five, the builds
+alternating statement by statement, on an i7-11700K (8 cores, 16
+threads), NVMe and btrfs with a desktop session running (load 1 to 3).
+The five runs of each lay within a few percent of the median for every
+statement over 20 ms; statements of a few milliseconds move between 2
+and 15 ms in both builds. Every statement returned the same rows at both
+(checksums of the output), and again at the last commit.
 
-| statement | long before ms | long now | wide before | wide now |
-|---|---|---|---|---|
-| values, a field, sorted by value | 452–471 | 5–6 | 1115–1302 | 10–16 |
-| the same, descending | 575–632 | 5–6 | 1113–1272 | 13–17 |
-| values, a field and a packet, sorted by value | 684–697 | 5–8 | 75–82 | 8–10 |
-| values, a field above a number, sorted by value | 31–35 | 5–6 | 63–70 | 12–15 |
-| values, a field above a number | 6–7 | 6–7 | 64–73 | 12–14 |
-| values, a field above any number | 26 | 5 | 64–73 | 11–12 |
-| values, a field | 5 | 5–6 | 5–7 | 6–8 |
-| values, after a receive time | 70–73 | 72–78 | 652–823 | 646–711 |
-| `count(*)` of `packets` | 269–274 | 179–190 | 83–98 | 65–72 |
-| `count(*)` of `field_values` | 55–56 | 38–41 | 137–160 | 105–110 |
-| packets, the run's first | 5 | 6–8 | 5–8 | 5–6 |
-| packets, after a receive time | 141–143 | 144–158 | 243–273 | 240–261 |
-| packets per APID, whole store | 2846–2881 | 2814–2966 | 698–817 | 841–846 |
+| statement | long before ms | long now | small before | small now | wide before | wide now | 200 files before | 200 files now |
+|---|---|---|---|---|---|---|---|---|
+| packets of the run (the builder's first statement) | 1072 | 3.0 | 3.5 | 2.8 | 3.3 | 3.3 | 1051 | 14 |
+| … from one source | 1072 | 2.9 | 3.6 | 2.8 | 77 | 3.3 | 968 | 14 |
+| … of one APID | 776 | 2.8 | 3.6 | 2.9 | 4.8 | 3.6 | 726 | 14 |
+| … after a receive time | 5525 | 23 | 6.1 | 3.0 | 236 | 10 | 5214 | 15 |
+| … after a packet time | 5463 | 23 | 6.3 | 3.1 | 234 | 10 | 5236 | 14 |
+| … with a label | 990 | 230 | 3.6 | 3.0 | 223 | 216 | 932 | 16 |
+| … sorted by receive time, descending | 1303 | 3.0 | 4.1 | 3.1 | 3.5 | 3.4 | 1775 | 17 |
+| … sorted by packet time | 1255 | 24 | 4.0 | 3.0 | 3.4 | 3.4 | 1203 | 18 |
+| … after a receive time, sorted by it, descending | 5633 | 3.0 | 6.6 | 3.0 | 3.4 | 3.4 | 5921 | 17 |
+| … of one APID, sorted by receive time | 2833 | 3.0 | 4.9 | 3.0 | 16 | 4.5 | 2927 | 22 |
+| … sorted by sequence count | 1239 | 725 | 5.2 | 3.9 | 406 | 227 | 1255 | 780 |
+| values of the run | 462 | 3.0 | 3.3 | 2.9 | 5.8 | 5.5 | 231 | 16 |
+| … from one source | 481 | 2.9 | 3.4 | 3.0 | 339 | 3.5 | 226 | 16 |
+| … of a field | 336 | 3.0 | 3.2 | 2.8 | 7.6 | 8.4 | 170 | 15 |
+| … after a receive time | 1444 | 23 | 3.9 | 3.1 | 586 | 31 | 622 | 17 |
+| … sorted by receive time | 506 | 3.1 | 3.6 | 3.1 | 13110 | 3.6 | 238 | 32 |
+| … the same, descending | 2498 | 3.1 | 4.8 | 3.1 | 16892 | 3.7 | 413 | 37 |
+| … sorted by value (no field) | 494 | 133 | 6.0 | 3.3 | 13211 | 357 | 236 | 166 |
+| … the same, descending | 603 | 216 | 4.3 | 3.9 | 13857 | 801 | 312 | 131 |
+| … of a field, sorted by value | 351 | 3.1 | 3.4 | 3.0 | 11 | 9.7 | 178 | 46 |
+| … of a field after a receive time, sorted by it, descending | 1453 | 3.3 | 3.8 | 3.1 | 4080 | 4.7 | 431 | 115 |
+| … with `∋` on the text (nothing matches) | 136 | 103 | 2.6 | 2.5 | 239 | 273 | 66 | 54 |
+| newest packets, whole store (`order by receive_time desc limit 100`) | 11132 | 3.6 | | | 4867 | 6.5 | 7621 | 19 |
+| values joined to their packets, receive time above 0 | 377 | 451 | | | 17122 | 1479 | 180 | 213 |
+| `count(*)` of `packets` | 164 | 147 | | | 66 | 57 | 184 | 162 |
+| `count(*)` of `field_values` | 34 | 34 | | | 115 | 115 | 25 | 27 |
+| `count(*)` of `packet_view` for the run | 843 | 141 | 3.8 | 2.7 | 414 | 60 | 863 | 163 |
+| `count(*)` of `value_view` for the run | 409 | 61 | 2.8 | 2.5 | 14722 | 163 | 198 | 37 |
+| packets per APID, whole store | 2558 | 2526 | | | 757 | 741 | 2285 | 2265 |
+| one packet by id | 2.4 | 2.5 | | | 6.6 | 6.0 | 13 | 14 |
 
-Values after a receive time look each value's packet up to test its
-time, one lookup a value; SQLite's own tables did that in 414 ms on the
-wide run, the segment files take about 150 ms more.
-
-Measured again for files read in parallel (c991d80 against this build,
-the same statements, two rounds of medians of five, alternating, in the
-state described for ingest): every statement returns the same rows, and
-every time is within the rounds' own spread (statements of a few
-milliseconds move between 4 and 20 ms in both builds); the slowest,
-packets per APID over the whole store, took 2454–2459 and 2483 ms on
-the long run, 629–631 and 625–628 ms on the wide one. A plot or a
-density read straight from the store (no server) takes the same at both,
-to 0.01 ms.
+What is left slow reads the whole run because nothing it asks can skip
+any of it: a label, a value's text or `∋` on the file, and a sort by the
+sequence count, the index, the field, or by value with no field (sorted
+by SQLite, but only the run's rows). A join of values with their packets
+on the long run and a read of every value on the wide one take 6 to 8%
+longer than at c5f645c (measured after the last commit: 411 and 440 ms
+for the join, 215 and 228 ms for every value; in the table, a commit
+before, the join on the 200 files took 18% longer); counts of the whole tables take
+what they took, since SQLite steps through each row either way. Before,
+a store of several runs made SQLite put `runs` and `files` outermost,
+read every packet of the run's files and sort them; the first statement
+of the long run took 4 to 9 ms alone in its store (measured at
+c991d80) and 1.07 s with six small runs beside it.
 
 ### Timeline
 
@@ -406,7 +442,9 @@ The UI carries almost no text, so the controls are listed here:
 **SQL** opens a small builder, so common questions need no typing: choose a
 table (packets, logs, problems or files), add filters, a column to sort by
 and a row limit. It writes the statement into the box below, where it can be
-edited before running. `∋` means "contains".
+edited before running. `∋` means "contains". Its statements read only the run
+chosen, in the order asked for, so they take what that run's rows take
+however many other runs the store holds (see Store).
 
 ### File browser
 
@@ -601,7 +639,8 @@ tests/        end-to-end tests, decoders against damaged input, and the test
               store_sql.rs pins which index the oracle statements use
               vtab.rs runs the same SQL over the tables served from the segment
               files and over the oracle tables a store opened for tests
-              writes, and pins the plans of the query builder's statements
+              writes, in stores of one run and of several, and pins the
+              plans of the query builder's statements
               parallel.rs checks that files read on several threads, out of
               order or failing, are stored as files read one at a time
 tools/        ui-load.js measures the page in a headless Chrome
@@ -636,36 +675,41 @@ times move on their own. `LOAD_PACKETS=300000` does both runs in under a
 minute.
 
 Measured at `LOAD_PACKETS=1000000` on an i7-11700K (8 cores, 16 threads),
-NVMe and btrfs with a desktop session running, c991d80 against this build
-(medians; two runs of each, both shown where they differ):
+NVMe and btrfs with a desktop session running (load 1 to 3), c5f645c
+against this build (medians; this build run twice, both shown where they
+differ):
 
 | | long before | long now | wide before | wide now |
 |---|---|---|---|---|
-| ingest | 0.7–0.8 s | 0.3 s | 1.6 s | 0.6–0.7 s |
-| peak memory of ingest | 16 MB | 23 MB | 17 MB | 28 MB |
-| ingest again, nothing changed | 0.06 s | 0.02 s | 0.06 s | 0.02 s |
+| ingest | 0.4 s | 0.4 s | 0.8 s | 0.8 s |
+| peak memory of ingest | 22 MB | 23 MB | 27 MB | 28 MB |
+| ingest again, nothing changed | 0.02 s | 0.02 s | 0.02 s | 0.02 s |
 | store with segments | 185 MB | 185 MB | 351 MB | 351 MB |
-| opening the page | 1.0–1.1 ms | 1.1–4.6 ms | 33–36 ms | 32 ms |
-| one view with 6 plots, a tenth | 5.3–5.5 ms | 5.0–5.6 ms | 33 ms | 32–33 ms |
-| query: count packets | 17 ms | 17 ms | 16–19 ms | 17 ms |
-| query: largest values of a field | 1.0 ms | 1.0 ms | 2.6–2.7 ms | 2.5–2.6 ms |
-| query: packets per stream | 281 ms | 282–284 ms | 228 ms | 230–231 ms |
-| query: newest packets | 1154–1167 ms | 1145–1179 ms | 1146–1150 ms | 1133–1163 ms |
+| opening the page | 1.1 ms | 1.0–1.2 ms | 37.8 ms | 35.6–37.1 ms |
+| one view with 6 plots, a tenth | 6.2 ms | 5.9 ms | 36.6 ms | 36.5 ms |
+| query: count packets | 18.3 ms | 15.7 ms | 17.6 ms | 16.6 ms |
+| query: largest values of a field | 1.1 ms | 0.9 ms | 3.0 ms | 2.9 ms |
+| query: packets per stream | 313 ms | 264 ms | 264 ms | 207 ms |
+| query: newest packets | 1342 ms | 0.9 ms | 1333 ms | 1.2–1.3 ms |
 
 Requests of a millisecond or two are marked as changed now and then by
-the test (opening the long run's page 1.1 ms one run, 4.6 ms the next;
-the wide run's narrowest plots 0.7 and 1.8 ms), and the earlier build's
-two runs differ as much (its whole-run density 5.3 and 2.3 ms); read
-straight from the stores those requests take the same at both builds.
+the test (this build's whole-run delay plot 1.0 ms one run, 0.8 ms the
+next, against 0.8 ms), and neither build's code for the page's requests
+changed.
 
-At `LOAD_PACKETS=10000000`, in the same state: the long run ingested in
-7.4 s with 18 MB at c991d80 and 3.1 s with 24 MB now (3.3 million
-packets a second), the wide one in 16.6 s with 19 MB and 6.8 s with
-33 MB (1.5 million a second); ingesting again with nothing changed 0.52
-and 0.06 s, 0.48 and 0.04 s; stores 1.76 and 3.43 GB at both; count
-packets 160 and 157 ms at both, packets per stream 3270 and 3289 ms on
-the long run. At both, the "newest packets" query is stopped by the
-server's 10 s time limit.
+At `LOAD_PACKETS=10000000`, with the machine busier (load 2 to 14): the
+wide run ingested in 12.2 s at c5f645c and 11.3 s now, 32 MB at both,
+stores 3.43 GB; count packets 229 and 191 ms, packets per stream 4308 and
+4019 ms; the "newest packets" query was stopped by the server's 10 s time
+limit at c5f645c and takes 1.6 to 2.8 ms now. Run back to back, two pairs
+at c5f645c and now differed by no more than they moved between pairs
+(opening the page 104 and 97 ms, then 92 and 94 ms; the whole-run density
+138 and 117 ms, then 115 and 122 ms). The long run fails at c5f645c: its
+"newest packets" query is stopped by the time limit inside the tables,
+whose message the test does not take for the server's stop; now it
+passes, ingesting in 4.9 s (busy machine) with 25 MB, a 1.76 GB store,
+count packets 177 ms, packets per stream 3932 ms and newest packets
+1.7 ms.
 
 ```
 packetlane serve --db store.db --root <run folder>

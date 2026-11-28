@@ -55,20 +55,55 @@ more than the highest any segment holds.
 (`shell::vtab`), registered on every connection the store opens, with the
 columns the SQLite tables of those names had. Nothing about them is in
 the database file, so a stock `sqlite3` opens it and sees every other
-table, but not these two. The store reads the `segments` rows inside the
+table, but not these two. The store reads the `segments` rows (with each
+segment's run and path) and every lane's source, APID and type inside the
 read transaction a statement runs in and hands them to the tables, so a
 statement reads the segments listed when it started; if one of them was
 replaced meanwhile, the statement is run once more on a fresh list. A
 page's reads of the segment files do the same, with all their SQL in one
-read transaction. Constraints only ever skip what cannot match, and
-SQLite checks every row it gets; `packets` is read in id order or in
-order of a time clock (from the time-order sections), either way up,
-`field_values` in packet order, or for a field in order of number (from
-the value-order section, merged across series and segments), and a
-field's narrow range of numbers is gathered from there and handed out in
-packet order. A count of every packet or every value reads no record. The
-time limit of a read-only connection is checked inside those reads,
-where SQLite's own progress handler does not run.
+read transaction.
+
+Each table also has hidden columns (named `pl_…`, in no `SELECT *` and
+matched by no natural join) for what the views `packet_view` and
+`value_view` used to join `runs`, `files`, `lanes` and `packets` for: the
+run's folder, the file's path, the lane's source, the times as text
+(made byte for byte as SQLite's `strftime` made them, by
+`pure::time::sqlite_time_text`, and with no type, as the expressions had
+none), and on `field_values` its packet's APID, index and times. Each
+view reads one table, so that a run, a source, an APID, a range of time
+or an order asked of it reaches the table, and SQLite has no other table
+to put first: before, with several runs in a store, it put `runs` and
+then `files` outermost, read every packet of the run's files and sorted
+them. The views are made by `Store::open`; a connection that cannot write
+a store last written by an earlier build shadows its views with
+temporary ones of this build's form (the rows are the same).
+
+Constraints only ever skip what cannot match, and SQLite checks every row
+it gets, except a run's folder or a file's path given as a text, which
+every plan applies exactly by reading only that run's or file's segments.
+A run, path, file, source, lane, APID or type skips the segments without
+it and the lanes not it; the planner is told how many packets that
+leaves, from the list, when the value is a constant. `packets` is read
+in id order or in order of a time clock (from the time-order sections),
+either way up, and by the time as text with the packets of one
+millisecond by id, as SQLite's own sort gave them; a range of time is
+first counted in the time orders, and if it holds at most 64 K packets
+they are gathered from there and handed out in id order. `field_values`
+is read in packet order, each value tested by its packet's record (a
+block at a time) where a bound on the packet asks; for a field in order
+of number (from the value-order section, merged across series and
+segments), with a field's narrow range of numbers gathered from there and
+handed out in packet order; in order of a time of its packets (the
+packets in that order, each with its values, found through a window of
+the values section); or, for a range of time, the packets gathered as for
+`packets` and their values. One packet's values are looked up through
+the window a cursor keeps from the lookup before, so a join that looks
+them up in packet order reads each part of the section once; a lookup
+outside it is a binary search with a read a step, and is priced so. A
+count of every packet or every value reads no record (SQLite has no way
+for a virtual table to give a count without stepping each row). The time
+limit of a read-only connection is checked inside those reads, where
+SQLite's own progress handler does not run.
 
 A segment's sorted sections (time orders, kept numbers by lane and
 series, checksums, values by series and number) are written through
@@ -138,7 +173,10 @@ reading threads, each into a temporary file of its own.
 The tests open stores with `Store::open_with_oracle`, which also writes
 the rows the old `packets` and `field_values` tables held to
 `oracle_packets` and `oracle_field_values`, and check the segment files,
-and the same SQL over the virtual tables, against them.
+and the same SQL over the virtual tables, against them. They do so in stores of one
+run and of several of different sizes, for every statement the query
+builder writes, and pin that each reads only the run asked for, in the
+order asked for, with nothing sorted afterwards.
 
 ## Decoders
 
