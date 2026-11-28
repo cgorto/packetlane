@@ -1641,3 +1641,64 @@ fn ranges_of_time_give_what_the_tables_gave_gathered_or_not() {
         }
     }
 }
+
+/// Each packet's values looked up one packet at a time, in id order, the
+/// other way, in time order and at random, through the window a cursor
+/// keeps between lookups: what the tables gave. And a join of values with
+/// their packets under a bound the planner cannot see reads the values
+/// first and looks each packet up, rather than the packets in time order
+/// with a search of the values for each.
+#[test]
+fn values_looked_up_packet_by_packet_give_what_the_tables_gave() {
+    let s = several_runs();
+    let reader = s.reader();
+    for sql in [
+        "SELECT p.id, v.field, v.num, v.text FROM {P} p CROSS JOIN {V} v ON v.packet_id = p.id ORDER BY p.id",
+        "SELECT p.id, v.field, v.num FROM {P} p CROSS JOIN {V} v ON v.packet_id = p.id ORDER BY p.id DESC",
+        "SELECT p.id, v.field, v.num FROM {P} p CROSS JOIN {V} v ON v.packet_id = p.id ORDER BY p.receive_ns, p.id",
+        "SELECT p.id, v.num FROM {P} p CROSS JOIN {V} v ON v.packet_id = p.id AND v.field = 'V' ORDER BY p.packet_ns DESC, p.id",
+        "SELECT p.id, v.num FROM {P} p CROSS JOIN {V} v ON v.packet_id = p.id AND v.field = 'ARR[1]' AND v.num > 2 ORDER BY p.id",
+        "SELECT p.id, v.num FROM {P} p CROSS JOIN {V} v ON v.packet_id = p.id WHERE p.sum % 7 = 1 ORDER BY p.sum, p.id",
+        "SELECT x.id, v.field FROM findings x CROSS JOIN {V} v ON v.packet_id = x.packet_id ORDER BY x.id",
+        "SELECT COUNT(*) FROM {V} v JOIN {P} p ON p.id = v.packet_id WHERE p.receive_ns > (SELECT MIN(receive_min) FROM lanes)",
+    ] {
+        compare(&reader, sql);
+    }
+    // A store shaped as the wide run is: several files, two values a
+    // packet. There a search of the values for each packet costs far more
+    // than a lookup of each value's packet.
+    let s = Scratch::new();
+    let config = format!(
+        "{KEPT_CONFIG}\n[[packet]]\napid = 19\nname = \"TWO\"\n  [[packet.field]]\n  name = \"A\"\n  bit_offset = 112\n  bit_length = 16\n  keep = true\n  [[packet.field]]\n  name = \"B\"\n  bit_offset = 128\n  bit_length = 8\n  keep = true\n"
+    );
+    s.write("w/packetlane.toml", config.as_bytes());
+    for host in 0..4u32 {
+        let mut log = cosmos4_header(true, "kept", "bench");
+        for i in 0..25_000u32 {
+            let r = T0 + i64::from(i) * 1_000_000 + i64::from(host);
+            log.extend(kept_entry(19, i, r, r - 1_000));
+        }
+        s.write(&format!("w/host{host}/two.bin"), &log);
+    }
+    s.ingest("w");
+    assert_eq!(
+        s.reader()
+            .query_user("SELECT COUNT(*) FROM field_values", 1)
+            .unwrap()
+            .rows[0][0],
+        Cell::Int(200_000)
+    );
+    let reader = s.reader();
+    let sql = "SELECT COUNT(*) FROM field_values v JOIN packets p ON p.id = v.packet_id
+               WHERE p.receive_ns > (SELECT MIN(receive_min) FROM lanes)";
+    let steps = plan(&reader, sql);
+    let scans = table_scans(&steps);
+    assert!(
+        scans.len() == 2 && scans[0].starts_with("SCAN v ") && scans[1].contains("i="),
+        "{steps}"
+    );
+    compare(
+        &reader,
+        &sql.replace("field_values", "{V}").replace("packets", "{P}"),
+    );
+}

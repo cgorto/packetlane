@@ -72,8 +72,12 @@
 //! holds is read again, each time for the next part of it in order.
 //!
 //! `field_values` is read in packet order from the segments' values
-//! sections: a range of packets found by binary search, segments without
-//! a series of the packet and field asked for skipped, the others read
+//! sections: one packet's values through a window of the section the
+//! cursor keeps from the lookup before (so a join that looks them up in
+//! packet order reads each part once; a lookup outside it is a binary
+//! search, a read a step, and priced so), a range of packets found by
+//! binary search, segments without a series of the packet and field asked
+//! for skipped, the others read
 //! whole and their values tested by series and number, and by their
 //! packet's lane and times if asked (from the packet records, a block at a
 //! time). With a range of time, the packets in it are gathered as
@@ -2832,8 +2836,10 @@ unsafe impl<'vtab> VTab<'vtab> for ValuesTab {
                 .iter()
                 .any(|t| matches!(t.1, 'S' | 'a' | 'r' | 'p' | 'x' | 'y'));
             let scan = if id_eq {
-                // A binary search in a segment's values, then its few.
-                (values / segments).max(2.0).log2() + values / packets
+                // A binary search in a segment's values, a read a step, then
+                // its few; lookups in packet order find them in the window
+                // read before, but nothing here says they come in that order.
+                (values / segments).max(2.0).log2() * 4.0 + values / packets
             } else {
                 let scan = values * scan_part * if tested { 1.2 } else { 1.0 };
                 // With a range of time, the packets in it are gathered from
@@ -2944,6 +2950,7 @@ unsafe impl<'vtab> VTab<'vtab> for ValuesTab {
                 row: None,
                 bounds: None,
                 blocks: RefCell::new(Blocks::default()),
+                window: None,
             })
         })
     }
@@ -3556,6 +3563,15 @@ impl ValueWindow {
     /// The values of the packet at `index`, each with its place.
     fn values_of(&mut self, index: u32, out: &mut Vec<(u64, ValueRecord)>) -> VResult<()> {
         out.clear();
+        // A packet just past the window: the records after it.
+        let held = self.held();
+        if held > 0
+            && !self.covers(index)?
+            && self.index_at(held - 1)? < index
+            && self.start + held < self.records
+        {
+            self.fill(self.start + held)?;
+        }
         if !self.covers(index)? {
             let at = self
                 .opened
@@ -3694,6 +3710,7 @@ enum ValueSource {
     Picked(Picked),
     ByValue(ByValue),
     ByTime(Box<ValuesByTime>),
+    Listed(std::collections::VecDeque<ValueRow>),
 }
 
 impl ValueScan {
@@ -3811,6 +3828,80 @@ impl ValueScan {
     }
 }
 
+/// The window kept by a `field_values` cursor between lookups of one
+/// packet's values: its segment, the window, and which series match for
+/// the packet and field names it was made for.
+struct KeptWindow {
+    seg: usize,
+    window: ValueWindow,
+    names: (Option<String>, Option<String>),
+    series: Option<Vec<bool>>,
+}
+
+/// The values of one packet that match, through the window kept from the
+/// lookup before: lookups in packet order read each part of the values
+/// section once.
+fn packet_values(
+    r: &mut Reading,
+    kept: &mut Option<KeptWindow>,
+    at: usize,
+    id: i64,
+    b: &ValueBounds,
+) -> VResult<std::collections::VecDeque<ValueRow>> {
+    let seg = r
+        .manifest
+        .segs
+        .get(at)
+        .ok_or_else(|| fail("no such segment"))?;
+    let index = u32::try_from(id - seg.first).map_err(|_| fail("packet out of its segment"))?;
+    let names = (b.packet.clone(), b.field.clone());
+    if kept.as_ref().is_none_or(|k| k.seg != at) {
+        let opened = r.open(at)?;
+        *kept = Some(KeptWindow {
+            seg: at,
+            window: ValueWindow::new(opened, 1024)?,
+            names: (None, None),
+            series: None,
+        });
+    }
+    let k = kept.as_mut().ok_or_else(|| fail("no window"))?;
+    if k.names != names {
+        k.series = if b.packet.is_some() || b.field.is_some() {
+            Some(
+                r.open(at)?
+                    .matching(b.packet.as_deref(), b.field.as_deref())?,
+            )
+        } else {
+            None
+        };
+        k.names = names;
+    }
+    let mut found = Vec::new();
+    k.window.values_of(index, &mut found)?;
+    let mut rows = std::collections::VecDeque::with_capacity(found.len());
+    for (position, v) in found {
+        let wanted = k.series.as_ref().is_none_or(|ok| {
+            usize::try_from(v.series)
+                .ok()
+                .and_then(|s| ok.get(s))
+                .copied()
+                .unwrap_or(false)
+        });
+        if wanted && b.num.holds(v.num) {
+            rows.push_back(ValueRow {
+                seg: at,
+                packet_id: id,
+                position,
+                value: v,
+                text_unread: false,
+                unread: false,
+                packet: OnceCell::new(),
+            });
+        }
+    }
+    Ok(rows)
+}
+
 #[repr(C)]
 struct ValuesCursor {
     /// SQLite's part; must come first.
@@ -3822,6 +3913,9 @@ struct ValuesCursor {
     bounds: Option<ValueBounds>,
     /// The packet records of the values handed out.
     blocks: RefCell<Blocks>,
+    /// The window of a segment's values kept between lookups of one
+    /// packet's values (24 KB).
+    window: Option<KeptWindow>,
 }
 
 impl ValuesCursor {
@@ -3849,6 +3943,7 @@ impl ValuesCursor {
                 Some(ValueSource::Picked(picked)) => picked.next(),
                 Some(ValueSource::ByValue(scan)) => scan.next(&mut self.reading)?,
                 Some(ValueSource::ByTime(scan)) => scan.next(&mut self.reading)?,
+                Some(ValueSource::Listed(rows)) => rows.pop_front(),
                 None => None,
             };
             // In packet order the values of one packet, and the packets
@@ -3934,7 +4029,22 @@ unsafe impl VTabCursor for ValuesCursor {
                 let segs = with(r, &segs)?;
                 gathered = gather_by_time(r, &segs, &b.packets, false)?;
             }
-            self.scan = Some(if let Some((clock, rows)) = gathered {
+            let one = plan & (PLAN_COUNT | PLAN_BY_VALUE | PLAN_BY_TIME) == 0
+                && b.packets.id.lo == b.packets.id.hi;
+            self.scan = Some(if one {
+                // One packet's values, through the window kept from the
+                // lookup before.
+                match segs.first() {
+                    Some(&at) => ValueSource::Listed(packet_values(
+                        r,
+                        &mut self.window,
+                        at,
+                        b.packets.id.lo,
+                        &b,
+                    )?),
+                    None => ValueSource::Listed(std::collections::VecDeque::new()),
+                }
+            } else if let Some((clock, rows)) = gathered {
                 ValueSource::ByTime(Box::new(ValuesByTime {
                     packets: PacketFeed::Listed(GatheredScan {
                         clock,
