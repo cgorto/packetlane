@@ -2584,28 +2584,31 @@ impl PacketsCursor {
     }
 
     fn start(&mut self, access: Access, b: PacketBounds) -> VResult<()> {
-        let m = Arc::clone(&self.reading.manifest);
-        self.bounds = Some(b.clone());
         self.source = PacketSource::Done;
         self.row = None;
         if b.empty() {
+            self.bounds = Some(b);
             return Ok(());
         }
         if b.id.lo == b.id.hi {
-            // One packet: found by binary search on the listed ranges.
+            // One packet: found by binary search on the listed ranges. A
+            // join does this once a row, so nothing is copied.
             let id = b.id.lo;
-            let Some(at) = m
+            let m = &self.reading.manifest;
+            if let Some(at) = m
                 .holding(id)
-                .filter(|&at| m.segs.get(at).is_some_and(|s| b.may_hold(&m, s)))
-            else {
-                return Ok(());
-            };
-            let p = self.blocks.get(&self.reading, at, id)?;
-            if b.holds(&m, &p) {
-                self.row = Some(PacketRow::with_record(id, at, p));
+                .filter(|&at| m.segs.get(at).is_some_and(|s| b.may_hold(m, s)))
+            {
+                let p = self.blocks.get(&self.reading, at, id)?;
+                if b.holds(&self.reading.manifest, &p) {
+                    self.row = Some(PacketRow::with_record(id, at, p));
+                }
             }
+            self.bounds = Some(b);
             return Ok(());
         }
+        let m = Arc::clone(&self.reading.manifest);
+        self.bounds = Some(b.clone());
         let segs: Vec<usize> = (0..m.segs.len())
             .filter(|&at| m.segs.get(at).is_some_and(|s| b.may_hold(&m, s)))
             .collect();
@@ -2645,8 +2648,7 @@ unsafe impl VTabCursor for PacketsCursor {
                 self.plan = Some((text.to_string(), decode_plan(idx_str)));
             }
             let constraints = self.plan.as_ref().map_or(&[][..], |(_, p)| p.as_slice());
-            let m = Arc::clone(&self.reading.manifest);
-            let b = PacketBounds::read(&m, constraints, args);
+            let b = PacketBounds::read(&self.reading.manifest, constraints, args);
             self.start(Access::decode(plan), b)
         })
     }
@@ -3021,6 +3023,8 @@ unsafe impl<'vtab> VTab<'vtab> for ValuesTab {
                 row: None,
                 bounds: None,
                 blocks: RefCell::new(Blocks::default()),
+                packet: OnceCell::new(),
+                tested: false,
                 window: None,
             })
         })
@@ -3171,8 +3175,6 @@ struct ValueRow {
     /// Only the place is known: everything else must be read from the
     /// record in the values section.
     unread: bool,
-    /// The value's packet record, once read.
-    packet: OnceCell<PacketRecord>,
 }
 
 /// A `field_values` plan for a count of every value: no column used and
@@ -3208,7 +3210,6 @@ impl Places {
                     },
                     text_unread: false,
                     unread: true,
-                    packet: OnceCell::new(),
                 }));
             }
             let Some(&at) = self.segs.get(self.next) else {
@@ -3354,7 +3355,6 @@ impl Picked {
             },
             text_unread: p.text,
             unread: false,
-            packet: OnceCell::new(),
         })
     }
 }
@@ -3537,7 +3537,6 @@ impl ByValue {
             },
             text_unread: v.text,
             unread: false,
-            packet: OnceCell::new(),
         };
         self.advance(r, slot)?;
         Ok(Some(row))
@@ -3767,7 +3766,6 @@ impl ValuesByTime {
                     value: v,
                     text_unread: false,
                     unread: false,
-                    packet: p.record.clone(),
                 });
             }
         }
@@ -3832,7 +3830,6 @@ impl ValueScan {
                 value: v,
                 text_unread: false,
                 unread: false,
-                packet: OnceCell::new(),
             }));
         }
     }
@@ -3966,7 +3963,6 @@ fn packet_values(
                 value: v,
                 text_unread: false,
                 unread: false,
-                packet: OnceCell::new(),
             });
         }
     }
@@ -3984,6 +3980,12 @@ struct ValuesCursor {
     bounds: Option<ValueBounds>,
     /// The packet records of the values handed out.
     blocks: RefCell<Blocks>,
+    /// The current value's packet record, once read.
+    packet: OnceCell<PacketRecord>,
+    /// Whether each value's packet is tested here, on its record, for
+    /// bounds on its lane or times (a time order has tested all but the
+    /// other clock's).
+    tested: bool,
     /// The window of a segment's values kept between lookups of one
     /// packet's values (24 KB).
     window: Option<KeptWindow>,
@@ -3994,20 +3996,33 @@ impl ValuesCursor {
         if let (Some(ValueSource::Places(places)), Some(row)) = (&mut self.scan, &mut self.row)
             && places.step_in_place(row)
         {
+            if self.packet.get().is_some() {
+                self.packet.take();
+            }
             return self.reading.tick();
         }
-        // Bounds on the packet's lane or times are tested here, on its
-        // record; a time order has tested all but the other clock's.
-        let tested = match (&self.scan, &self.bounds) {
-            (Some(ValueSource::ByTime(t)), Some(b)) => b
-                .packets
-                .times
-                .get(1 - t.packets.clock())
-                .is_some_and(|r| r.bounded),
-            (_, Some(b)) => b.packets.on_records(),
-            _ => false,
-        };
+        if self.packet.get().is_some() {
+            self.packet.take();
+        }
+        if !self.tested {
+            self.row = match &mut self.scan {
+                Some(ValueSource::Packets(scan)) => scan.next(&mut self.reading)?,
+                Some(ValueSource::Places(places)) => places.next(&mut self.reading)?,
+                Some(ValueSource::Picked(picked)) => picked.next(),
+                Some(ValueSource::ByValue(scan)) => scan.next(&mut self.reading)?,
+                Some(ValueSource::ByTime(scan)) => scan.next(&mut self.reading)?,
+                Some(ValueSource::Listed(rows)) => rows.pop_front(),
+                None => None,
+            };
+            if self.row.is_none() {
+                self.scan = None;
+            }
+            return Ok(());
+        }
         loop {
+            if self.packet.get().is_some() {
+                self.packet.take();
+            }
             self.row = match &mut self.scan {
                 Some(ValueSource::Places(places)) => places.next(&mut self.reading)?,
                 Some(ValueSource::Packets(scan)) => scan.next(&mut self.reading)?,
@@ -4020,7 +4035,7 @@ impl ValuesCursor {
             // In packet order the values of one packet, and the packets
             // after it, come from one block.
             if let (Some(row), Some(b)) = (&self.row, &self.bounds)
-                && tested
+                && self.tested
             {
                 self.reading.tick()?;
                 let p = self
@@ -4030,7 +4045,7 @@ impl ValuesCursor {
                 if !b.packets.holds(&self.reading.manifest, &p) {
                     continue;
                 }
-                let _ = row.packet.set(p);
+                let _ = self.packet.set(p);
             }
             break;
         }
@@ -4040,16 +4055,16 @@ impl ValuesCursor {
         Ok(())
     }
 
-    /// The packet record of a value.
-    fn packet<'a>(&self, row: &'a ValueRow) -> VResult<&'a PacketRecord> {
-        if let Some(p) = row.packet.get() {
+    /// The packet record of the current value (`row`, as read).
+    fn packet(&self, row: &ValueRow) -> VResult<&PacketRecord> {
+        if let Some(p) = self.packet.get() {
             return Ok(p);
         }
         let p = self
             .blocks
             .borrow_mut()
             .get(&self.reading, row.seg, row.packet_id)?;
-        Ok(row.packet.get_or_init(|| p))
+        Ok(self.packet.get_or_init(|| p))
     }
 }
 
@@ -4162,6 +4177,15 @@ unsafe impl VTabCursor for ValuesCursor {
                     bounds: b,
                 })
             });
+            self.tested = match (&self.scan, &self.bounds) {
+                (Some(ValueSource::ByTime(t)), Some(b)) => b
+                    .packets
+                    .times
+                    .get(1 - t.packets.clock())
+                    .is_some_and(|r| r.bounded),
+                (_, Some(b)) => b.packets.on_records(),
+                _ => false,
+            };
             self.step()
         })
     }
@@ -4199,7 +4223,6 @@ unsafe impl VTabCursor for ValuesCursor {
                         value,
                         text_unread: false,
                         unread: false,
-                        packet: OnceCell::new(),
                     };
                     &read
                 }
