@@ -313,9 +313,12 @@ and the 200 files of 50,000 packets ("200 files", one run). Each build
 queried a store it had ingested itself; medians of five, the builds
 alternating statement by statement, on an i7-11700K (8 cores, 16
 threads), NVMe and btrfs with a desktop session running (load 1 to 3).
-The five runs of each lay within a few percent of the median for every
-statement over 20 ms; statements of a few milliseconds move between 2
-and 15 ms in both builds. Every statement returned the same rows at both
+For most statements over 20 ms the five runs of each lay within 10% of
+the median; three on the 200 files spread widely now (values sorted by
+receive time descending 19 to 188 ms, by packet time descending 77 to
+129 ms, of a field after a receive time sorted by it 18 to 203 ms), and
+statements of a few milliseconds move between 2 and 15 ms in both
+builds. Every statement returned the same rows at both
 (checksums of the output), and again at the last commit.
 
 | statement | long before ms | long now | small before | small now | wide before | wide now | 200 files before | 200 files now |
@@ -362,8 +365,8 @@ before, the join on the 200 files took 18% longer); counts of the whole tables t
 what they took, since SQLite steps through each row either way. Before,
 a store of several runs made SQLite put `runs` and `files` outermost,
 read every packet of the run's files and sort them; the first statement
-of the long run took 4 to 9 ms alone in its store (measured at
-c991d80) and 1.07 s with six small runs beside it.
+of the long run took 4 to 9 ms when the run was alone in its store
+(measured with the store holding that run alone, before c5f645c) and 1.07 s with six small runs beside it.
 
 ### Timeline
 
