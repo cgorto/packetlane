@@ -365,8 +365,8 @@ before, the join on the 200 files took 18% longer); counts of the whole tables t
 what they took, since SQLite steps through each row either way. Before,
 a store of several runs made SQLite put `runs` and `files` outermost,
 read every packet of the run's files and sort them; the first statement
-of the long run took 4 to 9 ms when the run was alone in its store
-(measured with the store holding that run alone, before c5f645c) and 1.07 s with six small runs beside it.
+of the long run took 4 to 9 ms with the run alone in its store
+(measured before c5f645c) and 1.07 s with six small runs beside it.
 
 ### Timeline
 
