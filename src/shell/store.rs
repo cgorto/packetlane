@@ -421,6 +421,13 @@ impl Store {
         }
     }
 
+    /// For tests: a range of time gathers at most `n` packets from the
+    /// time orders, so that a small store reads as a large range would.
+    #[doc(hidden)]
+    pub fn gather_at_most(&self, n: u64) {
+        self.shared.gather_at_most(n);
+    }
+
     /// For tests: something to do each time segments have been listed and
     /// before they are opened, such as replacing one, to show what a
     /// reader does when that happens between the two.

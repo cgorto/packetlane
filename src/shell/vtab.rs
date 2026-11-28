@@ -51,8 +51,13 @@
 //! skipping segments by their listed id range, run, file, lanes and time
 //! ranges; a single id is a binary search on the listed ranges and one
 //! read, and the block of records it read is kept for the next lookup, so a
-//! join that looks packets up in id order reads each block once. Or it is
-//! read from the segments' time-order sections, merged by time and then id,
+//! join that looks packets up in id order reads each block once. With a range
+//! of time (on either clock, as a number or as text), the packets in it are
+//! first counted in each segment's time order (two binary searches), on
+//! the clock that holds fewer; if there are at most 64 K they are gathered
+//! from there and handed out in id order, so that a narrow range costs what
+//! it holds; else the segments are read in id order and each packet
+//! tested. Or it is read from the segments' time-order sections, merged by time and then id,
 //! either way up: for a range of receive or packet time, or for an order by
 //! one. Packets without that time are not in those sections; with no range
 //! to rule them out they are read from the packet records, first when the
@@ -71,7 +76,8 @@
 //! a series of the packet and field asked for skipped, the others read
 //! whole and their values tested by series and number, and by their
 //! packet's lane and times if asked (from the packet records, a block at a
-//! time). With a field and a
+//! time). With a range of time, the packets in it are gathered as
+//! for `packets` if few, and each one's values read. With a field and a
 //! range of numbers asked for, the values between those numbers are first
 //! counted in the series' value order (two binary searches a series); if
 //! there are at most 64 K of them they are gathered from there, put in
@@ -110,7 +116,7 @@ use std::collections::{BinaryHeap, HashMap, HashSet};
 use std::ffi::{CStr, c_int};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::Instant;
 
@@ -158,6 +164,8 @@ pub struct Shared {
     used: AtomicBool,
     /// Set when a listed segment was found replaced.
     stale: AtomicBool,
+    /// Most packets a range of time gathers (see [`gather_by_time`]).
+    gather_most: AtomicU64,
     state: Mutex<State>,
 }
 
@@ -173,6 +181,7 @@ impl Shared {
             folder,
             used: AtomicBool::new(false),
             stale: AtomicBool::new(false),
+            gather_most: AtomicU64::new(GATHER_MOST),
             state: Mutex::new(State::default()),
         })
     }
@@ -209,6 +218,12 @@ impl Shared {
         let manifest = Manifest::load(conn)?;
         self.state().manifest = Some(Arc::new(manifest));
         Ok(())
+    }
+
+    /// For tests: gathers at most `n` packets for a range of time, so that
+    /// a small store takes the way a large range does.
+    pub fn gather_at_most(&self, n: u64) {
+        self.gather_most.store(n, Ordering::Relaxed);
     }
 
     /// Whether a listed segment was found replaced since the last call.
@@ -506,6 +521,7 @@ struct Reading {
     manifest: Arc<Manifest>,
     deadline: Option<Instant>,
     ticks: u32,
+    gather_most: u64,
 }
 
 impl Reading {
@@ -517,6 +533,7 @@ impl Reading {
             manifest,
             deadline,
             ticks: 0,
+            gather_most: shared.gather_most.load(Ordering::Relaxed),
         })
     }
 
@@ -1597,6 +1614,20 @@ unsafe impl<'vtab> VTab<'vtab> for PacketsTab {
                 text: false,
             };
             let mut cost = id_scan + if id_eq { segments.log2() + 1.0 } else { 0.0 };
+            // With a range of time, the packets in it are gathered from the
+            // time orders and put in id order, if few.
+            let timed =
+                |a: char, b: char| sides(&taken, a) != (false, 0) || sides(&taken, b) != (false, 0);
+            let fewest = [timed('r', 'x'), timed('p', 'y')]
+                .iter()
+                .zip(r.time_scan)
+                .filter(|(bounded, _)| **bounded)
+                .map(|(_, n)| n)
+                .fold(f64::INFINITY, f64::min);
+            if !id_eq && fewest <= GATHER_MOST as f64 {
+                let gather = fewest * 1.2 + if access.records { out } else { 0.0 } + 1.0;
+                cost = cost.min(gather);
+            }
             let mut ordered = by_id_order.is_some();
             // A plan that leaves an order asked for to be sorted afterwards is
             // weighed at four times its cost.
@@ -1673,6 +1704,7 @@ unsafe impl<'vtab> VTab<'vtab> for PacketsTab {
                 bounds: None,
                 row: None,
                 blocks: Blocks::default(),
+                records: false,
                 plan: None,
             })
         })
@@ -2199,10 +2231,140 @@ impl TimeScan {
     }
 }
 
+/// Most packets [`gather_by_time`] gathers to hand out in id order: 64 K,
+/// of 32 bytes each, 2 MB.
+const GATHER_MOST: u64 = 1 << 16;
+
+/// A packet found in a time order: its segment, id, lane and time.
+#[derive(Debug, Clone, Copy)]
+struct Gathered {
+    seg: usize,
+    id: i64,
+    lane: u32,
+    ns: i64,
+}
+
+/// The packets of the segments at `segs` whose time on a clock lies in
+/// the bounds' range on it, whose id is in range and whose lane may match,
+/// in id order (descending if `desc`), with the clock they were found on:
+/// first counted in each segment's time order (two binary searches), on
+/// the clock that holds fewer, and gathered from there if at most
+/// [`GATHER_MOST`]; `None` if more, or if no time is bounded. A narrow
+/// range of time costs what it holds, whatever order the packets are in.
+fn gather_by_time(
+    r: &mut Reading,
+    segs: &[usize],
+    b: &PacketBounds,
+    desc: bool,
+) -> VResult<Option<(usize, Vec<Gathered>)>> {
+    // The clock, how many in range, and each segment's range of records.
+    type Counted = (usize, u64, Vec<(usize, u64, u64)>);
+    let mut best: Option<Counted> = None;
+    for c in 0..2 {
+        let Some(range) = b.times.get(c).filter(|t| t.bounded && !t.empty) else {
+            continue;
+        };
+        let which = if c == 0 {
+            Clock::Receive
+        } else {
+            Clock::Packet
+        };
+        let mut total = 0u64;
+        let mut ranges = Vec::new();
+        for &at in segs {
+            let opened = r.open(at)?;
+            let position = |t: i64| {
+                opened
+                    .seg
+                    .time_position(which, t)
+                    .map_err(|e| fail(e.to_string()))
+            };
+            let from = position(range.lo)?;
+            let to = match range.hi.checked_add(1) {
+                Some(t) => position(t)?,
+                None => opened.seg.timed(which).map_err(|e| fail(e.to_string()))?,
+            };
+            if from < to {
+                total = total.saturating_add(to - from);
+                ranges.push((at, from, to));
+            }
+            if total > r.gather_most {
+                break;
+            }
+        }
+        if total <= r.gather_most && best.as_ref().is_none_or(|(_, n, _)| total < *n) {
+            best = Some((c, total, ranges));
+        }
+    }
+    let Some((c, total, ranges)) = best else {
+        return Ok(None);
+    };
+    let which = if c == 0 {
+        Clock::Receive
+    } else {
+        Clock::Packet
+    };
+    let mut out = Vec::with_capacity(usize::try_from(total).unwrap_or(0));
+    for (at, from, to) in ranges {
+        let Some(seg) = r.manifest.segs.get(at) else {
+            continue;
+        };
+        let (first, packets) = (seg.first, seg.packets());
+        let opened = r.open(at)?;
+        let (offset, _) = opened
+            .seg
+            .section_bytes(KIND_TIME, which)
+            .map_err(|e| fail(e.to_string()))?;
+        let bytes = |n: u64| n.saturating_mul(TIME_BYTES as u64).saturating_add(offset);
+        let mut reader = Records::<TIME_BYTES>::new(opened, bytes(from), bytes(to), SCAN_BUFFER);
+        while let Some(raw) = reader.read()? {
+            r.tick()?;
+            let t = TimeRecord::decode(&raw);
+            if u64::from(t.index) >= packets {
+                return Err(fail("a time record names no packet"));
+            }
+            let id = first.saturating_add(i64::from(t.index));
+            if b.id.holds(id) && b.lanes.holds(&r.manifest, i64::from(t.lane)) {
+                out.push(Gathered {
+                    seg: at,
+                    id,
+                    lane: t.lane,
+                    ns: t.ns,
+                });
+            }
+        }
+    }
+    if desc {
+        out.sort_unstable_by_key(|g| Reverse(g.id));
+    } else {
+        out.sort_unstable_by_key(|g| g.id);
+    }
+    Ok(Some((c, out)))
+}
+
+/// Packets gathered from a time order, handed out in id order.
+struct GatheredScan {
+    clock: usize,
+    rows: std::vec::IntoIter<Gathered>,
+}
+
+impl GatheredScan {
+    fn next(&mut self) -> Option<PacketRow> {
+        self.rows.next().map(|g| PacketRow {
+            id: g.id,
+            seg: g.seg,
+            lane: Some(g.lane),
+            time: Some((self.clock, g.ns)),
+            record: OnceCell::new(),
+        })
+    }
+}
+
 enum PacketSource {
     Done,
     Ids(IdScan),
     Times(Box<TimeScan>),
+    Gathered(GatheredScan),
 }
 
 /// Packet records read for lookups by id, the block last read kept for the
@@ -2299,6 +2461,8 @@ struct PacketsCursor {
     bounds: Option<PacketBounds>,
     row: Option<PacketRow>,
     blocks: Blocks,
+    /// Whether the plan's rows need their packet records.
+    records: bool,
     /// The plan's constraints as last decoded, and the text they came from:
     /// a join looks packets up with the same plan once a row.
     plan: Option<(String, Vec<(char, Op)>)>,
@@ -2321,7 +2485,15 @@ impl PacketsCursor {
             PacketSource::Done => None,
             PacketSource::Ids(scan) => scan.next(&mut self.reading, b)?,
             PacketSource::Times(scan) => scan.next(&mut self.reading, b)?,
+            PacketSource::Gathered(scan) => scan.next(),
         };
+        // Gathered rows in id order fetch their records a block at a time.
+        if let (PacketSource::Gathered(_), Some(row)) = (&self.source, &self.row)
+            && self.records
+        {
+            let p = self.blocks.get(&self.reading, row.seg, row.id)?;
+            let _ = row.record.set(p);
+        }
         if self.row.is_none() {
             self.source = PacketSource::Done;
         }
@@ -2366,8 +2538,15 @@ impl PacketsCursor {
         let segs: Vec<usize> = (0..m.segs.len())
             .filter(|&at| m.segs.get(at).is_some_and(|s| b.may_hold(&m, s)))
             .collect();
+        self.records = access.records;
         let Some(c) = access.clock else {
-            self.source = PacketSource::Ids(IdScan::new(segs, &b, access.desc, access.records));
+            self.source = match gather_by_time(&mut self.reading, &segs, &b, access.desc)? {
+                Some((clock, rows)) => PacketSource::Gathered(GatheredScan {
+                    clock,
+                    rows: rows.into_iter(),
+                }),
+                None => PacketSource::Ids(IdScan::new(segs, &b, access.desc, access.records)),
+            };
             return self.step();
         };
         self.source = PacketSource::Times(Box::new(TimeScan::new(
@@ -2608,35 +2787,41 @@ unsafe impl<'vtab> VTab<'vtab> for ValuesTab {
             let segments = stats.segments.max(1.0);
             // The share of packets in the segments read, and of those whose
             // values may match; values are reckoned to follow packets.
-            let (mut scan_part, mut out_part) = match manifest.as_deref() {
+            let (mut scan_part, mut out_part, mut timed) = match manifest.as_deref() {
                 Some(m) => {
                     let r = Reckoning::of(m, &known);
-                    (r.id_scan / packets, r.out / packets)
+                    let timed = (0..2)
+                        .filter(|&c| known.times.get(c).is_some_and(|t| t.bounded))
+                        .filter_map(|c| r.time_scan.get(c).copied())
+                        .fold(f64::INFINITY, f64::min);
+                    (r.id_scan / packets, r.out / packets, timed)
                 }
-                None => (1.0, 1.0),
+                None => (1.0, 1.0, f64::INFINITY),
             };
             let mut id_eq = known.id.lo == known.id.hi;
             for &(column, op) in &unknown {
+                // What reads fewer segments reads fewer timed packets too.
+                let narrow = match column {
+                    'i' if op == Op::Eq => {
+                        id_eq = true;
+                        1.0
+                    }
+                    'i' => 0.25,
+                    'R' => 1.0 / stats.runs,
+                    'F' | 'f' => 1.0 / segments,
+                    'S' => 1.0 / stats.sources,
+                    _ => 1.0,
+                };
+                scan_part *= narrow;
+                out_part *= narrow;
+                timed *= narrow;
                 match column {
-                    'i' if op == Op::Eq => id_eq = true,
-                    'i' => {
-                        scan_part *= 0.25;
-                        out_part *= 0.25;
-                    }
-                    'R' => {
-                        scan_part /= stats.runs;
-                        out_part /= stats.runs;
-                    }
-                    'F' | 'f' => {
-                        scan_part /= segments;
-                        out_part /= segments;
-                    }
-                    'S' => {
-                        scan_part /= stats.sources;
-                        out_part /= stats.sources;
-                    }
                     'a' => out_part /= (stats.lanes / stats.sources).max(1.0),
-                    'r' | 'p' | 'x' | 'y' => out_part *= if op == Op::Eq { 1e-6 } else { 0.25 },
+                    'r' | 'p' | 'x' | 'y' => {
+                        let part = if op == Op::Eq { 1e-6 } else { 0.25 };
+                        out_part *= part;
+                        timed = timed.min(packets * scan_part * part);
+                    }
                     _ => {}
                 }
             }
@@ -2650,7 +2835,15 @@ unsafe impl<'vtab> VTab<'vtab> for ValuesTab {
                 // A binary search in a segment's values, then its few.
                 (values / segments).max(2.0).log2() + values / packets
             } else {
-                values * scan_part * if tested { 1.2 } else { 1.0 }
+                let scan = values * scan_part * if tested { 1.2 } else { 1.0 };
+                // With a range of time, the packets in it are gathered from
+                // the time orders, if few, and their values read.
+                let gathered = timed;
+                if gathered <= GATHER_MOST as f64 {
+                    scan.min(gathered * (1.2 + values / packets) + 1.0)
+                } else {
+                    scan
+                }
             };
             let out = (if id_eq {
                 values / packets
@@ -3404,11 +3597,28 @@ impl ValueWindow {
     }
 }
 
-/// Kept values in order of a time clock of their packets and then packet
-/// id: the packets in that order, merged across segments, each with its
-/// values that match, in the order kept.
+/// Kept values of packets taken in some order, each packet's values that
+/// match in the order kept: in order of a time clock and then packet id,
+/// merged across segments, or gathered from a range of time and taken in
+/// id order.
+/// Where [`ValuesByTime`] takes its packets from.
+enum PacketFeed {
+    Time(TimeScan),
+    Listed(GatheredScan),
+}
+
+impl PacketFeed {
+    /// The clock whose range the packets were found by.
+    fn clock(&self) -> usize {
+        match self {
+            PacketFeed::Time(scan) => scan.clock,
+            PacketFeed::Listed(scan) => scan.clock,
+        }
+    }
+}
+
 struct ValuesByTime {
-    packets: TimeScan,
+    packets: PacketFeed,
     bounds: ValueBounds,
     /// Each segment's window and the series that match, by number (all if
     /// `None`), once met.
@@ -3424,7 +3634,11 @@ impl ValuesByTime {
             if let Some(v) = self.pending.pop_front() {
                 return Ok(Some(v));
             }
-            let Some(p) = self.packets.next(r, &self.bounds.packets)? else {
+            let p = match &mut self.packets {
+                PacketFeed::Time(scan) => scan.next(r, &self.bounds.packets)?,
+                PacketFeed::Listed(scan) => scan.next(),
+            };
+            let Some(p) = p else {
                 return Ok(None);
             };
             let seg = r
@@ -3623,7 +3837,7 @@ impl ValuesCursor {
             (Some(ValueSource::ByTime(t)), Some(b)) => b
                 .packets
                 .times
-                .get(1 - t.packets.clock)
+                .get(1 - t.packets.clock())
                 .is_some_and(|r| r.bounded),
             (_, Some(b)) => b.packets.on_records(),
             _ => false,
@@ -3695,7 +3909,44 @@ unsafe impl VTabCursor for ValuesCursor {
             };
             self.bounds = Some(b.clone());
             let r = &mut self.reading;
-            self.scan = Some(if plan & PLAN_COUNT != 0 {
+            // The segments with a series that matches.
+            let with = |r: &mut Reading, segs: &[usize]| -> VResult<Vec<usize>> {
+                let mut with = Vec::with_capacity(segs.len());
+                for &at in segs {
+                    let ok = r
+                        .open(at)?
+                        .matching(b.packet.as_deref(), b.field.as_deref())?;
+                    if ok.contains(&true) {
+                        with.push(at);
+                    }
+                }
+                Ok(with)
+            };
+            // In packet order with a range of time: the packets in it, if
+            // few, gathered from the time orders.
+            let cap = |segs: usize| (MERGE_BUFFERS / VALUE_BYTES / segs.max(1)).clamp(64, 1024);
+            let mut gathered = None;
+            if plan & (PLAN_COUNT | PLAN_BY_VALUE | PLAN_BY_TIME) == 0
+                && b.packets.times.iter().any(|t| t.bounded)
+                && b.packets.id.lo != b.packets.id.hi
+                && !b.empty()
+            {
+                let segs = with(r, &segs)?;
+                gathered = gather_by_time(r, &segs, &b.packets, false)?;
+            }
+            self.scan = Some(if let Some((clock, rows)) = gathered {
+                ValueSource::ByTime(Box::new(ValuesByTime {
+                    packets: PacketFeed::Listed(GatheredScan {
+                        clock,
+                        rows: rows.into_iter(),
+                    }),
+                    bounds: b,
+                    segs: HashMap::new(),
+                    cap: cap(segs.len()) as u64,
+                    pending: std::collections::VecDeque::new(),
+                    found: Vec::new(),
+                }))
+            } else if plan & PLAN_COUNT != 0 {
                 ValueSource::Places(Places {
                     segs,
                     next: 0,
@@ -3705,24 +3956,15 @@ unsafe impl VTabCursor for ValuesCursor {
                 let (num_desc, id_desc) = (plan & PLAN_NUM_DESC != 0, plan & PLAN_ID_DESC != 0);
                 ValueSource::ByValue(ByValue::new(r, &segs, b, num_desc, id_desc)?)
             } else if plan & PLAN_BY_TIME != 0 {
-                // Only the segments with a series that matches.
-                let mut with = Vec::with_capacity(segs.len());
-                for at in segs {
-                    let ok = r
-                        .open(at)?
-                        .matching(b.packet.as_deref(), b.field.as_deref())?;
-                    if ok.contains(&true) {
-                        with.push(at);
-                    }
-                }
+                let with = with(r, &segs)?;
                 let c = usize::from(plan & PLAN_TIME_PACKET != 0);
                 let (desc, ties) = (plan & PLAN_TIME_DESC != 0, plan & PLAN_TIME_TIES_DESC != 0);
                 let text = plan & PLAN_TIME_TEXT != 0;
                 let packets = TimeScan::new(r, &with, &b.packets, c, desc, ties, text)?;
                 // The windows share the merge's buffers.
-                let cap = (MERGE_BUFFERS / VALUE_BYTES / with.len().max(1)).clamp(64, 1024);
+                let cap = cap(with.len());
                 ValueSource::ByTime(Box::new(ValuesByTime {
-                    packets,
+                    packets: PacketFeed::Time(packets),
                     bounds: b,
                     segs: HashMap::new(),
                     cap: cap as u64,

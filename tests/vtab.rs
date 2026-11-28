@@ -1565,7 +1565,79 @@ fn many_packets_in_one_millisecond_order_by_id() {
         ),
     ] {
         let steps = plan(&reader, sql);
-        let sorted = steps.contains("TEMP B-TREE") && wants.starts_with("INDEX");
-        assert!(!sorted && steps.contains(wants), "{sql}\n{steps}");
+        assert!(
+            !steps.contains("TEMP B-TREE") && steps.contains(wants),
+            "{sql}\n{steps}"
+        );
+    }
+}
+
+/// Ranges of time, in several runs: the packets in them gathered from the
+/// time orders and handed out in id order, or (as for a range holding more
+/// than are gathered) read in id order and tested; either way what the
+/// tables gave, and in id order nothing is sorted afterwards.
+#[test]
+fn ranges_of_time_give_what_the_tables_gave_gathered_or_not() {
+    let s = several_runs();
+    let t = |ms: i64| T0 + ms * 1_000_000;
+    let mut statements = vec![
+        format!(
+            "SELECT id, receive_ns FROM {{P}} WHERE receive_ns BETWEEN {} AND {} ORDER BY id",
+            t(300),
+            t(400)
+        ),
+        format!(
+            "SELECT id FROM {{P}} WHERE receive_ns > {} ORDER BY id DESC LIMIT 50",
+            t(1500)
+        ),
+        format!(
+            "SELECT COUNT(*), SUM(length) FROM {{P}} WHERE packet_ns < {}",
+            t(200)
+        ),
+        format!(
+            "SELECT id FROM {{P}} WHERE receive_ns > {} AND packet_ns < {} ORDER BY id",
+            t(100),
+            t(900)
+        ),
+        format!(
+            "SELECT id FROM {{P}} WHERE lane_id = 2 AND receive_ns > {} ORDER BY id",
+            t(600)
+        ),
+        format!(
+            "SELECT id FROM {{P}} WHERE id BETWEEN 3000 AND 6100 AND receive_ns < {} ORDER BY id",
+            t(1200)
+        ),
+        "SELECT * FROM {PV} WHERE receive_time >= '2026-01-01T01:00:00' ORDER BY id LIMIT 300".into(),
+        "SELECT * FROM {PV} WHERE source = 'bench' AND receive_time < '2026-01-01T00:00:00.5' ORDER BY id".into(),
+        "SELECT * FROM {VV} WHERE receive_time BETWEEN '2026-01-01T00:00:00.3' AND '2026-01-01T00:00:00.9' ORDER BY id".into(),
+        "SELECT * FROM {VV} WHERE field = 'V' AND packet_time > '2026-01-01T01:00:01' ORDER BY id".into(),
+        "SELECT COUNT(*), SUM(value) FROM {VV} WHERE receive_time > '2026-01-01T00:00:01'".into(),
+        "SELECT * FROM {VV} WHERE apid = 18 AND receive_time > '2026-01-01T00:00:00.5' ORDER BY id".into(),
+        "SELECT * FROM {VV} WHERE receive_time > '2030' ORDER BY id".into(),
+    ];
+    for run in RUNS {
+        let root = s.root(run);
+        for filter in [
+            "receive_time > '2026-01-01T00:00:00.900'",
+            "packet_time <= '2026-01-01T01:00:01'",
+        ] {
+            let filters = [format!("run = '{root}'"), filter.to_string()];
+            statements.push(builder("{PV}", &PACKET_COLS, &filters, None));
+            statements.push(builder("{VV}", &VALUE_COLS, &filters, None));
+        }
+    }
+    for limit in [None, Some(0), Some(40)] {
+        let reader = s.reader();
+        if let Some(n) = limit {
+            reader.gather_at_most(n);
+        }
+        for sql in &statements {
+            compare(&reader, sql);
+            let ours = both(sql).0;
+            if ours.contains("ORDER BY id") || ours.contains("order by id") {
+                let steps = plan(&reader, &ours);
+                assert!(!steps.contains("TEMP B-TREE"), "{ours}\n{steps}");
+            }
+        }
     }
 }
