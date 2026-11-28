@@ -39,7 +39,11 @@
 //! # Plans
 //!
 //! Constraints are only ever used to skip what cannot match: SQLite is
-//! never told it may omit its own check, so it tests every row it gets. A
+//! not told it may omit its own check, so it tests every row it gets,
+//! except for a run's folder or a file's path equal to a text known when
+//! planning, which every plan applies by reading only the segments of
+//! that run or file (a count of a run's packets through the view would
+//! otherwise make and compare the run's folder for every row). A
 //! constraint whose value has a type the plan does not expect (`id = '7'`,
 //! `field = 5`, a text compared under another collation) is not used. A run,
 //! a path, a file, a source, a lane, an APID or a type asked for skips the
@@ -1283,18 +1287,27 @@ fn time_share(range: &Range, times: Option<(i64, i64)>) -> f64 {
 type Taken = (usize, char, Op);
 
 /// Passes the constraints to `filter`, in order, and returns the plan's
-/// description of them.
-fn take(info: &mut IndexInfo, taken: &[Taken]) -> VResult<()> {
+/// description of them. SQLite still tests each but those at `exact`.
+fn take(info: &mut IndexInfo, taken: &[Taken], exact: &[usize]) -> VResult<()> {
     let mut code = String::with_capacity(taken.len() * 2);
     for (n, &(i, column, op)) in taken.iter().enumerate() {
         let mut usage = info.constraint_usage(i);
         usage.set_argv_index(c_int::try_from(n + 1).map_err(|_| fail("too many constraints"))?);
-        usage.set_omit(false);
+        usage.set_omit(exact.contains(&i));
         code.push(column);
         code.push(op.code());
     }
     info.set_idx_str(&code);
     Ok(())
+}
+
+/// Whether SQLite may leave a constraint to the plan: a run's folder or a
+/// file's path equal to a text known when planning, compared as bytes (as
+/// the letters `R` and `F` are only given). Every plan reads only the
+/// segments of that run or file (or none, if no run or file is it), so
+/// SQLite's own test could only pass.
+fn is_exact(column: char, rhs: &VResult<Option<ValueRef<'_>>>) -> bool {
+    matches!(column, 'R' | 'F') && matches!(rhs, Ok(Some(ValueRef::Text(_))))
 }
 
 /// One side of a range costs a quarter of what it narrows, as SQLite
@@ -1524,6 +1537,7 @@ unsafe impl<'vtab> VTab<'vtab> for PacketsTab {
             // table are reckoned by averages.
             let mut known = PacketBounds::all();
             let mut unknown: Vec<(char, Op)> = Vec::new();
+            let mut exact: Vec<usize> = Vec::new();
             for (i, column, op, usable) in constraints {
                 let Some(op) = op.filter(|_| usable) else {
                     continue;
@@ -1536,6 +1550,9 @@ unsafe impl<'vtab> VTab<'vtab> for PacketsTab {
                     continue;
                 };
                 taken.push((i, column, op));
+                if is_exact(column, &info.rhs_value(i)) {
+                    exact.push(i);
+                }
                 match (manifest.as_deref(), info.rhs_value(i)) {
                     (Some(m), Ok(Some(v))) => known.narrow(m, column, op, v),
                     _ => unknown.push((column, op)),
@@ -1686,7 +1703,7 @@ unsafe impl<'vtab> VTab<'vtab> for PacketsTab {
                     ordered = order.is_some();
                 }
             }
-            take(info, &taken)?;
+            take(info, &taken, &exact)?;
             info.set_idx_num(access.encode());
             info.set_estimated_cost(cost);
             info.set_estimated_rows(out as i64);
@@ -2748,6 +2765,7 @@ unsafe impl<'vtab> VTab<'vtab> for ValuesTab {
             // reckoned by averages.
             let mut known = PacketBounds::all();
             let mut unknown: Vec<(char, Op)> = Vec::new();
+            let mut exact: Vec<usize> = Vec::new();
             let constraints: Vec<(usize, c_int, Option<Op>, bool)> = info
                 .constraints()
                 .enumerate()
@@ -2779,6 +2797,9 @@ unsafe impl<'vtab> VTab<'vtab> for ValuesTab {
                     _ => continue,
                 };
                 taken.push((i, column, op));
+                if is_exact(column, &info.rhs_value(i)) {
+                    exact.push(i);
+                }
                 if !matches!(column, 'k' | 'd' | 'n') {
                     match (manifest.as_deref(), info.rhs_value(i)) {
                         (Some(m), Ok(Some(v))) => known.narrow(m, column, op, v),
@@ -2859,7 +2880,7 @@ unsafe impl<'vtab> VTab<'vtab> for ValuesTab {
                 * if sides(&taken, 'k').0 { 0.01 } else { 1.0 }
                 * if num_eq { 0.01 } else { quarter(num_sides) })
             .max(1.0);
-            take(info, &taken)?;
+            take(info, &taken, &exact)?;
             info.set_estimated_rows(out as i64);
             let asked: Vec<(c_int, bool)> = info
                 .order_bys()

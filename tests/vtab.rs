@@ -1233,6 +1233,18 @@ fn several_runs_give_what_the_tables_gave() {
         "SELECT rel, COUNT(*) FROM {V} v JOIN files f ON f.id = v.file_id GROUP BY 1 ORDER BY 1".into(),
         "SELECT COUNT(*) FROM {V} v JOIN {P} p USING (file_id) WHERE p.id < 30".into(),
         "SELECT COUNT(*) FROM {V} NATURAL JOIN {P} WHERE packet_id < 30 AND id < 40".into(),
+        // A run or path given as a text is left to the table: it must give
+        // only that run's rows, alone, twice, or from another table.
+        format!("SELECT COUNT(*), SUM(length) FROM {{PV}} WHERE run = '{a}'"),
+        format!("SELECT COUNT(*), SUM(value) FROM {{VV}} WHERE run = '{a}'"),
+        format!("SELECT COUNT(*) FROM {{PV}} WHERE run = '{a}' AND run = '{}'", s.root("b")),
+        format!("SELECT COUNT(*) FROM {{PV}} WHERE run = '{a}' AND file = 'bench/dense.bin'"),
+        "SELECT COUNT(*), MIN(id), MAX(id) FROM {PV} WHERE file = 'bench/hour.bin'".into(),
+        "SELECT COUNT(*) FROM {VV} WHERE file = 'nothing'".into(),
+        "SELECT r.id, COUNT(*) FROM runs r JOIN {PV} p ON p.run = r.root GROUP BY 1 ORDER BY 1".into(),
+        "SELECT f.id, COUNT(*) FROM files f JOIN {VV} v ON v.file = f.rel GROUP BY 1 ORDER BY 1".into(),
+        format!("SELECT COUNT(*) FROM {{PV}} WHERE run = '{a}' COLLATE NOCASE"),
+        format!("SELECT COUNT(*) FROM {{PV}} WHERE run IN ('{a}', '{}')", s.root("c")),
         "SELECT * FROM {P} WHERE id = 4000".into(),
         "SELECT * FROM {V} WHERE packet_id = 4000".into(),
     ] {
