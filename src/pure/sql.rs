@@ -135,30 +135,6 @@ CREATE INDEX IF NOT EXISTS segment_lanes_file ON segment_lanes (file_id);
 -- Hands out the serial in each segment's name; AUTOINCREMENT never hands
 -- out a committed one again, so no name a reader listed is ever reused.
 CREATE TABLE IF NOT EXISTS segment_serial (id INTEGER PRIMARY KEY AUTOINCREMENT);
-DROP VIEW IF EXISTS value_view;
-CREATE VIEW value_view AS
-  SELECT v.packet_id AS id, r.root AS run, l.source, f.rel AS file, p.apid, v.packet, v.field,
-         v.num AS value, v.text,
-         strftime('%Y-%m-%dT%H:%M:%f', p.receive_ns / 1000000000.0, 'unixepoch') AS receive_time,
-         strftime('%Y-%m-%dT%H:%M:%f', p.packet_ns / 1000000000.0, 'unixepoch') AS packet_time,
-         p.idx, p.receive_ns, p.packet_ns
-  FROM field_values v
-  JOIN packets p ON p.id = v.packet_id
-  JOIN files f ON f.id = v.file_id
-  JOIN lanes l ON l.id = p.lane_id
-  JOIN runs r ON r.id = f.run_id;
-DROP VIEW IF EXISTS packet_view;
-CREATE VIEW packet_view AS
-  SELECT p.id, r.root AS run, l.source, f.rel AS file, p.apid,
-         CASE p.ptype WHEN 0 THEN 'tm' WHEN 1 THEN 'tc' END AS type,
-         p.seq, p.length,
-         strftime('%Y-%m-%dT%H:%M:%f', p.receive_ns / 1000000000.0, 'unixepoch') AS receive_time,
-         strftime('%Y-%m-%dT%H:%M:%f', p.packet_ns / 1000000000.0, 'unixepoch') AS packet_time,
-         p.label, p.idx, p.offset, p.ptype, p.receive_ns, p.packet_ns
-  FROM packets p
-  JOIN files f ON f.id = p.file_id
-  JOIN lanes l ON l.id = p.lane_id
-  JOIN runs r ON r.id = f.run_id;
 DROP VIEW IF EXISTS log_view;
 CREATE VIEW log_view AS
   SELECT g.id, r.root AS run, l.source, f.rel AS file,
@@ -183,6 +159,34 @@ CREATE VIEW file_view AS
   FROM files f
   JOIN runs r ON r.id = f.run_id;
 ";
+
+/// The two views over `packets` and `field_values`, each a statement of its
+/// own: a store opened only for reading, last written by a build whose
+/// views were other than these, shadows them with temporary views made from
+/// these statements (see `shell::store`). Each reads one table, with the
+/// run, file, source and packet columns the tables carry beside their own
+/// (see `shell::vtab`), so the constraints a query puts on them, and the
+/// order it asks for, reach the table and nothing is joined that SQLite
+/// could put first: the rows are those of the views that joined `runs`,
+/// `files`, `lanes` and `packets`.
+pub const VIEWS: [(&str, &str); 2] = [("value_view", VALUE_VIEW), ("packet_view", PACKET_VIEW)];
+
+pub const VALUE_VIEW: &str = "CREATE VIEW value_view AS
+  SELECT v.packet_id AS id, v.pl_run AS run, v.pl_source AS source, v.pl_file AS file,
+         v.pl_apid AS apid, v.packet, v.field, v.num AS value, v.text,
+         strftime('%Y-%m-%dT%H:%M:%f', v.pl_receive_ns / 1000000000.0, 'unixepoch') AS receive_time,
+         strftime('%Y-%m-%dT%H:%M:%f', v.pl_packet_ns / 1000000000.0, 'unixepoch') AS packet_time,
+         v.pl_idx AS idx, v.pl_receive_ns AS receive_ns, v.pl_packet_ns AS packet_ns
+  FROM field_values v";
+
+pub const PACKET_VIEW: &str = "CREATE VIEW packet_view AS
+  SELECT p.id, p.pl_run AS run, p.pl_source AS source, p.pl_file AS file, p.apid,
+         CASE p.ptype WHEN 0 THEN 'tm' WHEN 1 THEN 'tc' END AS type,
+         p.seq, p.length,
+         strftime('%Y-%m-%dT%H:%M:%f', p.receive_ns / 1000000000.0, 'unixepoch') AS receive_time,
+         strftime('%Y-%m-%dT%H:%M:%f', p.packet_ns / 1000000000.0, 'unixepoch') AS packet_time,
+         p.label, p.idx, p.offset, p.ptype, p.receive_ns, p.packet_ns
+  FROM packets p";
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Param {
@@ -616,14 +620,19 @@ pub const ALL_SEGMENTS: &str = "SELECT name FROM segments";
 
 /// The segments a statement over `packets` or `field_values` reads, in id
 /// order. Columns: file id, name, first and last packet id, lowest and
-/// highest receive time, lowest and highest packet time.
-pub const MANIFEST_SEGMENTS: &str = "SELECT file_id, name, first_packet, last_packet,
-            receive_min, receive_max, packet_min, packet_max
-     FROM segments ORDER BY first_packet";
-/// What each segment holds of each lane. Columns: file id, lane id, how
-/// many have a receive time, how many a packet time.
-pub const MANIFEST_LANES: &str =
-    "SELECT file_id, lane_id, receive_count, packet_count FROM segment_lanes";
+/// highest receive time, lowest and highest packet time, the file's run
+/// and its path within the run.
+pub const MANIFEST_SEGMENTS: &str = "SELECT s.file_id, s.name, s.first_packet, s.last_packet,
+            s.receive_min, s.receive_max, s.packet_min, s.packet_max, f.run_id, f.rel
+     FROM segments s JOIN files f ON f.id = s.file_id ORDER BY s.first_packet";
+/// What each segment holds of each lane, and the lane's source, APID and
+/// type (-1 for none). Columns: file id, lane id, how many packets, how
+/// many have a receive time, how many a packet time, source, APID, type.
+pub const MANIFEST_LANES: &str = "SELECT s.file_id, s.lane_id, s.count, s.receive_count,
+            s.packet_count, l.source, l.apid, l.ptype
+     FROM segment_lanes s JOIN lanes l ON l.id = s.lane_id";
+/// Every run's folder. Columns: id, root.
+pub const MANIFEST_RUNS: &str = "SELECT id, root FROM runs";
 /// How many numbers are kept, about, for the planner. Columns: count.
 pub const MANIFEST_VALUES: &str = "SELECT COALESCE(SUM(count), 0) FROM file_series";
 

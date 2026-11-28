@@ -4,13 +4,26 @@
 //! connection it opens, and nothing about them is written into the database
 //! file, so a stock `sqlite3` opens the file and sees every other table.
 //! They have the columns, types and meaning the SQLite tables of the same
-//! names had (see `pure::segment` for where each column comes from), and
-//! the views that name them are unchanged.
+//! names had (see `pure::segment` for where each column comes from).
+//!
+//! # Hidden columns
+//!
+//! Each also has hidden columns (not in `SELECT *`, nor matched by a
+//! natural join, with names no other table or view uses) that carry what
+//! the views `packet_view` and `value_view` used to join other tables for:
+//! the run's folder (`pl_run`), the file's path within it (`pl_file`) and
+//! the lane's source (`pl_source`); `field_values` also has its packet's
+//! APID, index and times (`pl_apid`, `pl_idx`, `pl_receive_ns`,
+//! `pl_packet_ns`). Each view reads one table, so that what a query asks of
+//! the view (a run, a source, an order) reaches the table, and no other
+//! table can be put before it. The run, path and source come from the list
+//! of segments (below); a value's packet columns from its packet record.
 //!
 //! # Which segments
 //!
 //! The store reads the list of segments (the `segments` and `segment_lanes`
-//! rows) inside the read transaction a statement runs in, before it runs,
+//! rows, with each segment's run and path and each lane's source, APID and
+//! type) inside the read transaction a statement runs in, before it runs,
 //! and hands it to the tables through [`Shared`]; every cursor of the
 //! statement takes that list. A segment the list names that is gone, or
 //! whose first packet is not the one listed, was replaced since: the cursor
@@ -23,17 +36,21 @@
 //! Constraints are only ever used to skip what cannot match: SQLite is
 //! never told it may omit its own check, so it tests every row it gets. A
 //! constraint whose value has a type the plan does not expect (`id = '7'`,
-//! `field = 5`, a text compared under another collation) is not used.
+//! `field = 5`, a text compared under another collation) is not used. A run,
+//! a path, a file, a source, a lane, an APID or a type asked for skips the
+//! segments that hold none of it, and the lanes that are not it; the
+//! planner is told how many packets those are, from the list, when the
+//! value is a constant.
 //!
 //! `packets` is read in id order, either way, segment after segment,
-//! skipping segments by their listed id range, file, lanes and time ranges;
-//! a single id is a binary search on the listed ranges and one read, and
-//! the block of records it read is kept for the next lookup, so a join that
-//! looks packets up in id order reads each block once. Or it is read from
-//! the segments' time-order sections, merged by time and then id, either
-//! way up: for a range of receive or packet time, or for an order by one.
-//! Packets without that time are not in those sections; with no range to
-//! rule them out they are read from the packet records, first when the
+//! skipping segments by their listed id range, run, file, lanes and time
+//! ranges; a single id is a binary search on the listed ranges and one
+//! read, and the block of records it read is kept for the next lookup, so a
+//! join that looks packets up in id order reads each block once. Or it is
+//! read from the segments' time-order sections, merged by time and then id,
+//! either way up: for a range of receive or packet time, or for an order by
+//! one. Packets without that time are not in those sections; with no range
+//! to rule them out they are read from the packet records, first when the
 //! order is ascending and last when it is descending, as SQLite orders
 //! nulls. Rows read in time order fetch their packet record only for a
 //! column that needs it. An order is claimed only when it is the one
@@ -43,7 +60,9 @@
 //! `field_values` is read in packet order from the segments' values
 //! sections: a range of packets found by binary search, segments without
 //! a series of the packet and field asked for skipped, the others read
-//! whole and their values tested by series and number. With a field and a
+//! whole and their values tested by series and number, and by their
+//! packet's lane and times if asked (from the packet records, a block at a
+//! time). With a field and a
 //! range of numbers asked for, the values between those numbers are first
 //! counted in the series' value order (two binary searches a series); if
 //! there are at most 64 K of them they are gathered from there, put in
@@ -53,9 +72,13 @@
 //! the field (and packet) names in every segment, between the bounds on the
 //! number, merged: values without a number first when ascending and last
 //! when descending, as SQLite orders nulls; runs of one number turned round
-//! where packet ids go the other way. Its rowid is the segment's place in
-//! the list and the value's place in the segment, unique within a
-//! statement; the rowids the SQLite table had are kept nowhere.
+//! where packet ids go the other way. Or, for an order by a time of the
+//! values' packets (either way, then packet id either way), the packets
+//! are taken in that order as `packets` takes them, each with its values in
+//! the order kept, found through a window of the values section around
+//! the last ones found. Its rowid is the segment's place in the list and the
+//! value's place in the segment, unique within a statement; the rowids the
+//! SQLite table had are kept nowhere.
 //!
 //! Each read checks the time limit of the connection now and then, since
 //! SQLite's progress handler does not run while a table reads without
@@ -72,7 +95,7 @@
 //! body is run under `catch_unwind` and a panic becomes an error.
 
 use std::borrow::Cow;
-use std::cell::OnceCell;
+use std::cell::{OnceCell, RefCell};
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap, HashSet};
 use std::ffi::{CStr, c_int};
@@ -187,13 +210,6 @@ impl Shared {
         let state = self.state();
         (state.manifest.clone(), state.deadline)
     }
-
-    fn stats(&self) -> Stats {
-        self.state()
-            .manifest
-            .as_ref()
-            .map_or_else(Stats::guess, |m| m.stats)
-    }
 }
 
 /// Registers both tables on a connection.
@@ -215,6 +231,8 @@ struct Stats {
     lane_segments: f64,
     /// Packets with a time on each time clock.
     timed: [f64; 2],
+    runs: f64,
+    sources: f64,
 }
 
 impl Stats {
@@ -227,14 +245,34 @@ impl Stats {
             lanes: 10.0,
             lane_segments: 1.0,
             timed: [1e6, 1e6],
+            runs: 1.0,
+            sources: 1.0,
         }
     }
 }
 
-/// The segments a statement reads, as listed when it started.
+/// The segments a statement reads, as listed when it started, with what
+/// the store says of their runs and lanes.
 struct Manifest {
     segs: Vec<Seg>,
     stats: Stats,
+    /// Each run's folder, by run id.
+    roots: HashMap<i64, Box<str>>,
+    /// Each lane a segment holds, by lane id.
+    lanes: HashMap<i64, LaneFacts>,
+    /// The sources of those lanes, each once.
+    sources: Vec<Box<str>>,
+}
+
+/// What the store says of a lane: its source (a place in
+/// [`Manifest::sources`]), APID and type (-1 for none), and how many
+/// packets the listed segments hold of it.
+#[derive(Debug, Clone, Copy)]
+struct LaneFacts {
+    source: u32,
+    apid: i64,
+    ptype: i64,
+    count: u64,
 }
 
 struct Seg {
@@ -242,12 +280,15 @@ struct Seg {
     name: String,
     first: i64,
     last: i64,
+    /// The run of the segment's file, and the file's path within it.
+    run: i64,
+    rel: Box<str>,
     /// Lowest and highest receive and packet time.
     times: [Option<(i64, i64)>; 2],
     /// Packets with a receive and a packet time.
     timed: [u64; 2],
-    /// Lanes it holds packets of, in order.
-    lanes: Vec<i64>,
+    /// Lanes it holds packets of, in order, and how many of each.
+    lanes: Vec<(i64, u64)>,
     opened: OnceLock<Arc<Opened>>,
 }
 
@@ -257,7 +298,7 @@ impl Seg {
     }
 
     fn has_lane(&self, lane: i64) -> bool {
-        self.lanes.binary_search(&lane).is_ok()
+        self.lanes.binary_search_by_key(&lane, |e| e.0).is_ok()
     }
 }
 
@@ -275,11 +316,14 @@ impl Manifest {
                         _ => None,
                     })
                 };
+                let rel: String = r.get(9)?;
                 let seg = Seg {
                     file_id: r.get(0)?,
                     name: r.get(1)?,
                     first: r.get(2)?,
                     last: r.get(3)?,
+                    run: r.get(8)?,
+                    rel: rel.into_boxed_str(),
                     times: [time(4)?, time(6)?],
                     timed: [0, 0],
                     lanes: Vec::new(),
@@ -292,7 +336,9 @@ impl Manifest {
                 segs.push(seg);
             }
         }
-        let mut lanes = HashSet::new();
+        let mut lanes: HashMap<i64, LaneFacts> = HashMap::new();
+        let mut sources: Vec<Box<str>> = Vec::new();
+        let mut source_at: HashMap<String, u32> = HashMap::new();
         let mut entries = 0f64;
         {
             let mut stmt = conn.prepare_cached(sql::MANIFEST_LANES)?;
@@ -300,34 +346,76 @@ impl Manifest {
             while let Some(r) = rows.next()? {
                 let file: i64 = r.get(0)?;
                 let lane: i64 = r.get(1)?;
-                let (receive, packet): (i64, i64) = (r.get(2)?, r.get(3)?);
-                if let Some(seg) = at.get(&file).and_then(|&i| segs.get_mut(i)) {
-                    seg.lanes.push(lane);
-                    seg.timed[0] += u64::try_from(receive).unwrap_or(0);
-                    seg.timed[1] += u64::try_from(packet).unwrap_or(0);
-                    lanes.insert(lane);
-                    entries += 1.0;
+                let count = u64::try_from(r.get::<_, i64>(2)?).unwrap_or(0);
+                let (receive, packet): (i64, i64) = (r.get(3)?, r.get(4)?);
+                let Some(seg) = at.get(&file).and_then(|&i| segs.get_mut(i)) else {
+                    continue;
+                };
+                seg.lanes.push((lane, count));
+                seg.timed[0] += u64::try_from(receive).unwrap_or(0);
+                seg.timed[1] += u64::try_from(packet).unwrap_or(0);
+                entries += 1.0;
+                if let Some(facts) = lanes.get_mut(&lane) {
+                    facts.count += count;
+                    continue;
                 }
+                let source = r.get_ref(5)?.as_str()?;
+                let source = match source_at.get(source) {
+                    Some(&s) => s,
+                    None => {
+                        let s = u32::try_from(sources.len()).map_err(|_| "too many sources")?;
+                        source_at.insert(source.to_string(), s);
+                        sources.push(source.into());
+                        s
+                    }
+                };
+                lanes.insert(
+                    lane,
+                    LaneFacts {
+                        source,
+                        apid: r.get(6)?,
+                        ptype: r.get(7)?,
+                        count,
+                    },
+                );
             }
         }
         for seg in &mut segs {
             seg.lanes.sort_unstable();
+        }
+        let mut roots = HashMap::new();
+        {
+            let mut stmt = conn.prepare_cached(sql::MANIFEST_RUNS)?;
+            let mut rows = stmt.query([])?;
+            while let Some(r) = rows.next()? {
+                let root: String = r.get(1)?;
+                roots.insert(r.get::<_, i64>(0)?, root.into_boxed_str());
+            }
         }
         let values: i64 = conn
             .prepare_cached(sql::MANIFEST_VALUES)?
             .query_row([], |r| r.get(0))?;
         let packets: f64 = segs.iter().map(|s| s.packets() as f64).sum();
         let timed = |c: usize| segs.iter().map(|s| s.timed[c] as f64).sum::<f64>();
-        let lanes = lanes.len().max(1) as f64;
+        let lane_count = lanes.len().max(1) as f64;
+        let runs = segs.iter().map(|s| s.run).collect::<HashSet<_>>().len();
         let stats = Stats {
             packets,
             values: values.max(0) as f64,
             segments: segs.len() as f64,
-            lanes,
-            lane_segments: (entries / lanes).max(1.0),
+            lanes: lane_count,
+            lane_segments: (entries / lane_count).max(1.0),
             timed: [timed(0), timed(1)],
+            runs: runs.max(1) as f64,
+            sources: sources.len().max(1) as f64,
         };
-        Ok(Manifest { segs, stats })
+        Ok(Manifest {
+            segs,
+            stats,
+            roots,
+            lanes,
+            sources,
+        })
     }
 
     /// The segment holding a packet id.
@@ -335,8 +423,29 @@ impl Manifest {
         let at = self.segs.partition_point(|s| s.last < id);
         self.segs.get(at).filter(|s| s.first <= id).map(|_| at)
     }
-}
 
+    /// The run whose folder is `root`.
+    fn run_of(&self, root: &str) -> Option<i64> {
+        self.roots
+            .iter()
+            .find(|(_, r)| r.as_ref() == root)
+            .map(|(&id, _)| id)
+    }
+
+    /// The source named `name`, as a place in [`Manifest::sources`].
+    fn source_of(&self, name: &str) -> Option<u32> {
+        self.sources
+            .iter()
+            .position(|s| s.as_ref() == name)
+            .and_then(|i| u32::try_from(i).ok())
+    }
+
+    /// A lane's source, by name.
+    fn source(&self, lane: i64) -> Option<&str> {
+        let facts = self.lanes.get(&lane)?;
+        self.sources.get(facts.source as usize).map(|s| s.as_ref())
+    }
+}
 /// A segment opened for a statement, with what is read from it once.
 struct Opened {
     seg: Segment,
@@ -803,6 +912,173 @@ impl Equal {
     fn holds(&self, v: i64) -> bool {
         self.value.is_none_or(|w| w == v)
     }
+
+    /// Narrows to one integer found from a constraint of another kind.
+    fn set(&mut self, v: i64) {
+        self.narrow(ValueRef::Integer(v));
+    }
+}
+
+/// One text an equality asks for, compared as bytes; `None` if none or not
+/// a text, which narrows nothing.
+#[derive(Debug, Clone, Default)]
+struct EqualText {
+    value: Option<String>,
+    empty: bool,
+}
+
+impl EqualText {
+    fn narrow(&mut self, v: ValueRef<'_>) {
+        match v {
+            // A comparison with null is never true.
+            ValueRef::Null => self.empty = true,
+            ValueRef::Text(t) => match std::str::from_utf8(t) {
+                Ok(t) => match &self.value {
+                    Some(old) if old != t => self.empty = true,
+                    _ => self.value = Some(t.to_string()),
+                },
+                // No text a table gives is anything but UTF-8.
+                Err(_) => self.empty = true,
+            },
+            _ => {}
+        }
+    }
+}
+
+/// The segments a plan may read, by file, run and path within the run.
+#[derive(Debug, Clone, Default)]
+struct SegFilter {
+    file: Equal,
+    run: Equal,
+    rel: EqualText,
+    empty: bool,
+}
+
+impl SegFilter {
+    /// A constraint on the run's folder: the run of that folder, if any.
+    fn root(&mut self, m: &Manifest, v: ValueRef<'_>) {
+        let mut root = EqualText::default();
+        root.narrow(v);
+        if root.empty {
+            self.empty = true;
+        } else if let Some(root) = root.value {
+            match m.run_of(&root) {
+                Some(run) => self.run.set(run),
+                None => self.empty = true,
+            }
+        }
+    }
+
+    fn empty(&self) -> bool {
+        self.empty || self.file.empty || self.run.empty || self.rel.empty
+    }
+
+    fn holds(&self, s: &Seg) -> bool {
+        self.file.holds(s.file_id)
+            && self.run.holds(s.run)
+            && self.rel.value.as_deref().is_none_or(|r| r == &*s.rel)
+    }
+}
+
+/// The lanes a plan may read, by lane, by source, APID or type: each lane
+/// the store lists with its source, APID and type, and the packets of a
+/// lane share them (a packet's APID and type are its lane's, and a packet
+/// without a header is in a lane with neither).
+#[derive(Debug, Clone, Copy, Default)]
+struct LaneFilter {
+    lane: Equal,
+    source: Option<u32>,
+    apid: Equal,
+    ptype: Equal,
+    empty: bool,
+}
+
+impl LaneFilter {
+    fn source(&mut self, m: &Manifest, v: ValueRef<'_>) {
+        let mut name = EqualText::default();
+        name.narrow(v);
+        if name.empty {
+            self.empty = true;
+        } else if let Some(name) = name.value {
+            match m.source_of(&name) {
+                Some(s) if self.source.is_none_or(|old| old == s) => self.source = Some(s),
+                _ => self.empty = true,
+            }
+        }
+    }
+
+    fn active(&self) -> bool {
+        self.lane.value.is_some()
+            || self.source.is_some()
+            || self.apid.value.is_some()
+            || self.ptype.value.is_some()
+    }
+
+    fn empty(&self) -> bool {
+        self.empty || self.lane.empty || self.apid.empty || self.ptype.empty
+    }
+
+    /// Whether packets of a lane may match. A lane the store does not list
+    /// has no source, so no source matches it; its APID and type are left
+    /// to SQLite's own check.
+    fn holds(&self, m: &Manifest, lane: i64) -> bool {
+        if !self.lane.holds(lane) {
+            return false;
+        }
+        if self.source.is_none() && self.apid.value.is_none() && self.ptype.value.is_none() {
+            return true;
+        }
+        match m.lanes.get(&lane) {
+            Some(f) => {
+                self.source.is_none_or(|s| s == f.source)
+                    && self.apid.holds(f.apid)
+                    && self.ptype.holds(f.ptype)
+            }
+            None => self.source.is_none(),
+        }
+    }
+
+    /// Whether a segment holds packets of a lane that may match.
+    fn meets(&self, m: &Manifest, s: &Seg) -> bool {
+        if !self.active() {
+            return true;
+        }
+        match self.lane.value {
+            Some(lane) => s.has_lane(lane) && self.holds(m, lane),
+            None => s.lanes.iter().any(|&(lane, _)| self.holds(m, lane)),
+        }
+    }
+
+    /// How many packets of a segment are in lanes that may match.
+    fn count(&self, m: &Manifest, s: &Seg) -> u64 {
+        if !self.active() {
+            return s.packets();
+        }
+        s.lanes
+            .iter()
+            .filter(|&&(lane, _)| self.holds(m, lane))
+            .map(|&(_, n)| n)
+            .sum()
+    }
+}
+
+/// The share of a segment's timed packets whose time lies in a range,
+/// reckoned as if they were spread evenly between its lowest and highest.
+fn time_share(range: &Range, times: Option<(i64, i64)>) -> f64 {
+    let Some((lo, hi)) = times else {
+        return if range.bounded { 0.0 } else { 1.0 };
+    };
+    if !range.bounded {
+        return 1.0;
+    }
+    if !range.meets(lo, hi) {
+        return 0.0;
+    }
+    if hi <= lo {
+        return 1.0;
+    }
+    let (a, b) = (range.lo.max(lo) as f64, range.hi.min(hi) as f64);
+    ((b - a + 1.0) / (hi as f64 - lo as f64 + 1.0)).clamp(1e-6, 1.0)
 }
 
 /// A usable constraint a plan takes: its index in SQLite's list, the
@@ -861,6 +1137,11 @@ const P_PTYPE: c_int = 9;
 const P_SEQ: c_int = 10;
 const P_SUM: c_int = 11;
 const P_LABEL: c_int = 12;
+// Hidden: what `packet_view` would otherwise join `runs`, `files` and
+// `lanes` for.
+const P_RUN: c_int = 13;
+const P_REL: c_int = 14;
+const P_SOURCE: c_int = 15;
 
 /// How a `packets` plan reads, kept in its plan number: in id order or in
 /// order of a time clock (and then id), which way, and whether rows need
@@ -906,6 +1187,76 @@ fn is_id(column: c_int) -> bool {
     column == -1 || column == P_ID
 }
 
+/// The column letter a `packets` plan gives a usable constraint, if it
+/// takes it.
+fn packet_letter(column: c_int, op: Op, binary: impl Fn() -> bool) -> Option<char> {
+    Some(match column {
+        -1 | P_ID => 'i',
+        P_FILE if op == Op::Eq => 'f',
+        P_LANE if op == Op::Eq => 'l',
+        P_RECEIVE => 'r',
+        P_PACKET => 'p',
+        P_APID if op == Op::Eq => 'a',
+        P_PTYPE if op == Op::Eq => 't',
+        P_RUN if op == Op::Eq && binary() => 'R',
+        P_REL if op == Op::Eq && binary() => 'F',
+        P_SOURCE if op == Op::Eq && binary() => 'S',
+        _ => return None,
+    })
+}
+
+/// What a plan is reckoned to read and give: the packets of the segments
+/// an id scan reads, those it gives, and the records each time order reads
+/// (with the packets without the time, when nothing rules them out).
+#[derive(Debug, Clone, Copy)]
+struct Reckoning {
+    id_scan: f64,
+    out: f64,
+    time_scan: [f64; 2],
+}
+
+impl Reckoning {
+    /// From the listed segments and the constraints whose values are
+    /// known when planning: what an id scan would read, segment by
+    /// segment.
+    fn of(m: &Manifest, b: &PacketBounds) -> Reckoning {
+        let mut r = Reckoning {
+            id_scan: 0.0,
+            out: 0.0,
+            time_scan: [0.0, 0.0],
+        };
+        if b.empty() {
+            return r;
+        }
+        for s in &m.segs {
+            if !b.may_hold(m, s) {
+                continue;
+            }
+            let packets = s.packets() as f64;
+            let (lo, hi) = (b.id.lo.max(s.first), b.id.hi.min(s.last));
+            let part = ((hi - lo) as f64 + 1.0) / packets.max(1.0);
+            let lanes = b.lanes.count(m, s) as f64 / packets.max(1.0);
+            let shares = [0, 1].map(|c| time_share(&b.times[c], s.times[c]));
+            r.id_scan += packets * part;
+            r.out += packets * part * lanes * shares[0] * shares[1];
+            let clocks = r
+                .time_scan
+                .iter_mut()
+                .zip(&s.timed)
+                .zip(shares)
+                .zip(&b.times);
+            for (((scan, &timed), share), range) in clocks {
+                let timed = timed as f64;
+                *scan += timed * share * part;
+                if !range.bounded {
+                    *scan += (packets - timed).max(0.0) * part;
+                }
+            }
+        }
+        r
+    }
+}
+
 #[repr(C)]
 struct PacketsTab {
     /// SQLite's part; must come first.
@@ -936,7 +1287,8 @@ unsafe impl<'vtab> VTab<'vtab> for PacketsTab {
                     c"CREATE TABLE x(id INTEGER PRIMARY KEY, file_id INTEGER NOT NULL,
                       lane_id INTEGER NOT NULL, idx INTEGER NOT NULL, offset INTEGER NOT NULL,
                       length INTEGER NOT NULL, receive_ns INTEGER, packet_ns INTEGER,
-                      apid INTEGER, ptype INTEGER, seq INTEGER, sum INTEGER NOT NULL, label TEXT)",
+                      apid INTEGER, ptype INTEGER, seq INTEGER, sum INTEGER NOT NULL, label TEXT,
+                      pl_run TEXT HIDDEN, pl_file TEXT HIDDEN, pl_source TEXT HIDDEN)",
                 ),
                 PacketsTab {
                     base: sqlite3_vtab::default(),
@@ -949,75 +1301,110 @@ unsafe impl<'vtab> VTab<'vtab> for PacketsTab {
     fn best_index(&self, info: &mut IndexInfo) -> VResult<bool> {
         guard(|| {
             self.shared.used.store(true, Ordering::Relaxed);
-            let stats = self.shared.stats();
+            let (manifest, _) = self.shared.snapshot();
+            let stats = manifest.as_ref().map_or_else(Stats::guess, |m| m.stats);
+            let constraints: Vec<(usize, c_int, Option<Op>, bool)> = info
+                .constraints()
+                .enumerate()
+                .map(|(i, c)| (i, c.column(), Op::of(c.operator()), c.is_usable()))
+                .collect();
             let mut taken: Vec<Taken> = Vec::new();
-            for (i, c) in info.constraints().enumerate() {
-                if !c.is_usable() {
-                    continue;
-                }
-                let Some(op) = Op::of(c.operator()) else {
+            // Constraints with a value known now narrow what is reckoned
+            // segment by segment; those whose value comes from another
+            // table are reckoned by averages.
+            let mut known = PacketBounds::all();
+            let mut unknown: Vec<(char, Op)> = Vec::new();
+            for (i, column, op, usable) in constraints {
+                let Some(op) = op.filter(|_| usable) else {
                     continue;
                 };
-                let column = match c.column() {
-                    -1 | P_ID => 'i',
-                    P_FILE if op == Op::Eq => 'f',
-                    P_LANE if op == Op::Eq => 'l',
-                    P_RECEIVE => 'r',
-                    P_PACKET => 'p',
-                    _ => continue,
+                let binary = || {
+                    info.collation(i)
+                        .is_ok_and(|c| c.eq_ignore_ascii_case("BINARY"))
+                };
+                let Some(column) = packet_letter(column, op, binary) else {
+                    continue;
                 };
                 taken.push((i, column, op));
+                match (manifest.as_deref(), info.rhs_value(i)) {
+                    (Some(m), Ok(Some(v))) => known.narrow(m, column, op, v),
+                    _ => unknown.push((column, op)),
+                }
             }
             let n = stats.packets.max(1.0);
             let segments = stats.segments.max(1.0);
-            let (id_eq, id_sides) = sides(&taken, 'i');
-            let file_eq = sides(&taken, 'f').0;
-            let lane_eq = sides(&taken, 'l').0;
-            let file_part = if file_eq { 1.0 / segments } else { 1.0 };
-            let lane_part = if lane_eq {
-                (stats.lane_segments / segments).min(1.0)
-            } else {
-                1.0
+            let mut r = match manifest.as_deref() {
+                Some(m) => Reckoning::of(m, &known),
+                None => Reckoning {
+                    id_scan: n,
+                    out: n,
+                    time_scan: stats.timed,
+                },
             };
-            let time_part = |column: char| {
-                let (eq, s) = sides(&taken, column);
-                if eq { 1e-6 } else { quarter(s) }
-            };
-            let out = (n
-                * if id_eq { 1.0 / n } else { quarter(id_sides) }
-                * file_part
-                * if lane_eq {
-                    1.0 / stats.lanes.max(1.0)
-                } else {
-                    1.0
+            let (mut scan_part, mut out_part) = (1.0f64, 1.0f64);
+            let mut time_part = [1.0f64, 1.0];
+            let mut id_eq = known.id.lo == known.id.hi;
+            for &(column, op) in &unknown {
+                match column {
+                    'i' if op == Op::Eq => id_eq = true,
+                    'i' => {
+                        scan_part *= 0.25;
+                        out_part *= 0.25;
+                    }
+                    'R' => {
+                        scan_part /= stats.runs;
+                        out_part /= stats.runs;
+                    }
+                    'F' | 'f' => {
+                        scan_part /= segments;
+                        out_part /= segments;
+                    }
+                    'S' => {
+                        scan_part /= stats.sources;
+                        out_part /= stats.sources;
+                    }
+                    'l' => {
+                        scan_part *= (stats.lane_segments / segments).min(1.0);
+                        out_part /= stats.lanes.max(1.0);
+                    }
+                    'a' => out_part /= (stats.lanes / stats.sources).max(1.0),
+                    't' => out_part *= 0.5,
+                    'r' | 'p' => {
+                        let c = usize::from(column == 'p');
+                        let part = if op == Op::Eq { 1e-6 } else { 0.25 };
+                        time_part[c] *= part;
+                        out_part *= part;
+                    }
+                    _ => {}
                 }
-                * time_part('r')
-                * time_part('p'))
-            .max(1.0);
+            }
+            r.id_scan *= scan_part;
+            r.out = (r.out * out_part).max(1.0);
+            for (c, part) in time_part.iter().enumerate() {
+                r.time_scan[c] *= scan_part * part;
+            }
+            let out = if id_eq { 1.0 } else { r.out };
             // What a row needs beyond its id, file and index: its packet
             // record, or for a time order beyond its time and lane too.
             let used = info.col_used();
             let mask = |columns: &[c_int]| columns.iter().fold(0u64, |m, &c| m | (1u64 << c));
             let needs = |free: &[c_int]| used & !mask(free) != 0;
-            let filtered =
-                lane_eq || sides(&taken, 'r') != (false, 0) || sides(&taken, 'p') != (false, 0);
+            let free = [P_ID, P_FILE, P_IDX, P_RUN, P_REL];
+            let lanes = taken.iter().any(|t| matches!(t.1, 'l' | 'S' | 'a' | 't'));
+            let filtered = lanes || taken.iter().any(|t| matches!(t.1, 'r' | 'p'));
             let asked: Vec<(c_int, bool)> = info
                 .order_bys()
                 .map(|o| (o.column(), o.is_order_by_desc()))
                 .collect();
 
             // In id order.
-            let id_scan = if id_eq {
-                1.0
-            } else {
-                n * quarter(id_sides) * file_part * lane_part
-            };
+            let id_scan = if id_eq { 1.0 } else { r.id_scan.max(1.0) };
             let by_id_order = asked.first().filter(|(c, _)| is_id(*c));
             let mut access = Access {
                 clock: None,
                 desc: by_id_order.is_some_and(|o| o.1),
                 ties_desc: false,
-                records: filtered || needs(&[P_ID, P_FILE, P_IDX]),
+                records: filtered || needs(&free),
             };
             let mut cost = id_scan + if id_eq { segments.log2() + 1.0 } else { 0.0 };
             let mut ordered = by_id_order.is_some();
@@ -1035,13 +1422,8 @@ unsafe impl<'vtab> VTab<'vtab> for PacketsTab {
                 if !bounded && order.is_none() {
                     continue;
                 }
-                let timed = stats.timed.get(c).copied().unwrap_or(n);
-                let mut scan = timed * time_part(code) * file_part * lane_part;
-                if !bounded {
-                    // Packets without the time are read too, in id order.
-                    scan += (n - timed).max(0.0);
-                }
-                let records = needs(&[P_ID, P_FILE, P_LANE, P_IDX, column]);
+                let scan = r.time_scan.get(c).copied().unwrap_or(n);
+                let records = needs(&[free.as_slice(), &[P_LANE, column]].concat());
                 let here = scan * 1.2 + if records { out } else { 0.0 } + 1.0;
                 if here < cost || (order.is_some() && !ordered && here < cost * 4.0) {
                     let (desc, ties_desc) = order.unwrap_or((false, false));
@@ -1076,7 +1458,7 @@ unsafe impl<'vtab> VTab<'vtab> for PacketsTab {
                 source: PacketSource::Done,
                 bounds: None,
                 row: None,
-                block: None,
+                blocks: Blocks::default(),
                 plan: None,
             })
         })
@@ -1084,52 +1466,63 @@ unsafe impl<'vtab> VTab<'vtab> for PacketsTab {
 }
 
 /// What a `packets` plan is narrowed by.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 struct PacketBounds {
     id: Range,
-    file: Equal,
-    lane: Equal,
+    segs: SegFilter,
+    lanes: LaneFilter,
     times: [Range; 2],
 }
 
 impl PacketBounds {
-    fn read(plan: &[(char, Op)], args: &Filters<'_>) -> PacketBounds {
-        let mut b = PacketBounds {
+    fn all() -> PacketBounds {
+        PacketBounds {
             id: Range::all(),
-            file: Equal::default(),
-            lane: Equal::default(),
+            segs: SegFilter::default(),
+            lanes: LaneFilter::default(),
             times: [Range::all(), Range::all()],
-        };
+        }
+    }
+
+    fn narrow(&mut self, m: &Manifest, column: char, op: Op, v: ValueRef<'_>) {
+        match column {
+            'i' => self.id.narrow(op, v),
+            'f' => self.segs.file.narrow(v),
+            'l' => self.lanes.lane.narrow(v),
+            'r' => self.times[0].narrow(op, v),
+            'p' => self.times[1].narrow(op, v),
+            'a' => self.lanes.apid.narrow(v),
+            't' => self.lanes.ptype.narrow(v),
+            'R' => self.segs.root(m, v),
+            'F' => self.segs.rel.narrow(v),
+            'S' => self.lanes.source(m, v),
+            _ => {}
+        }
+    }
+
+    fn read(m: &Manifest, plan: &[(char, Op)], args: &Filters<'_>) -> PacketBounds {
+        let mut b = PacketBounds::all();
         for (&(column, op), v) in plan.iter().zip(args.iter()) {
-            match column {
-                'i' => b.id.narrow(op, v),
-                'f' => b.file.narrow(v),
-                'l' => b.lane.narrow(v),
-                'r' => b.times[0].narrow(op, v),
-                'p' => b.times[1].narrow(op, v),
-                _ => {}
-            }
+            b.narrow(m, column, op, v);
         }
         b
     }
 
     fn empty(&self) -> bool {
-        self.id.empty || self.file.empty || self.lane.empty || self.times.iter().any(|t| t.empty)
+        self.id.empty
+            || self.segs.empty()
+            || self.lanes.empty()
+            || self.times.iter().any(|t| t.empty)
     }
 
     /// Whether rows must be read to apply the bounds.
     fn on_records(&self) -> bool {
-        self.lane.value.is_some() || self.times.iter().any(|t| t.bounded)
+        self.lanes.active() || self.times.iter().any(|t| t.bounded)
     }
 
     /// Whether a segment may hold a packet that matches.
-    fn may_hold(&self, s: &Seg) -> bool {
-        if !self.id.meets(s.first, s.last) || !self.file.holds(s.file_id) {
-            return false;
-        }
-        if let Some(lane) = self.lane.value
-            && !s.has_lane(lane)
-        {
+    fn may_hold(&self, m: &Manifest, s: &Seg) -> bool {
+        if !self.id.meets(s.first, s.last) || !self.segs.holds(s) || !self.lanes.meets(m, s) {
             return false;
         }
         for (range, times) in self.times.iter().zip(&s.times) {
@@ -1143,8 +1536,8 @@ impl PacketBounds {
         true
     }
 
-    fn holds(&self, p: &PacketRecord) -> bool {
-        self.lane.holds(i64::from(p.lane))
+    fn holds(&self, m: &Manifest, p: &PacketRecord) -> bool {
+        self.lanes.holds(m, i64::from(p.lane))
             && self.times[0].holds_opt(p.receive_ns)
             && self.times[1].holds_opt(p.packet_ns)
     }
@@ -1337,7 +1730,7 @@ impl IdScan {
                 Some(_) => p.packet_ns.is_some(),
                 None => false,
             };
-            if missing || !b.holds(&p) {
+            if missing || !b.holds(&r.manifest, &p) {
                 continue;
             }
             return Ok(Some(PacketRow::with_record(id, open.seg, p)));
@@ -1395,6 +1788,93 @@ struct TimeScan {
 }
 
 impl TimeScan {
+    /// Packets of the segments at `segs` in order of time clock `c` and then
+    /// id, each way as asked, within the bounds' range on that clock.
+    fn new(
+        reading: &Reading,
+        segs: &[usize],
+        b: &PacketBounds,
+        c: usize,
+        desc: bool,
+        ties_desc: bool,
+    ) -> VResult<TimeScan> {
+        let m = Arc::clone(&reading.manifest);
+        let which = if c == 0 {
+            Clock::Receive
+        } else {
+            Clock::Packet
+        };
+        let range = b.times.get(c).copied().unwrap_or_else(Range::all);
+        let mut untimed = Vec::new();
+        let mut slots = Vec::new();
+        let buffer = (MERGE_BUFFERS / segs.len().max(1)).clamp(4 << 10, SCAN_BUFFER);
+        for &at in segs {
+            let Some(seg) = m.segs.get(at) else {
+                continue;
+            };
+            let opened = reading.open(at)?;
+            let timed = opened.seg.timed(which).map_err(|e| fail(e.to_string()))?;
+            if !range.bounded && timed < opened.seg.packets() {
+                untimed.push(at);
+            }
+            if timed == 0 {
+                continue;
+            }
+            let (offset, length) = opened
+                .seg
+                .section_bytes(KIND_TIME, which)
+                .map_err(|e| fail(e.to_string()))?;
+            let position = |t: i64| -> VResult<u64> {
+                opened
+                    .seg
+                    .time_position(which, t)
+                    .map_err(|e| fail(e.to_string()))
+            };
+            let bytes = |p: u64| {
+                p.checked_mul(TIME_BYTES as u64)
+                    .and_then(|b| b.checked_add(offset))
+                    .ok_or_else(|| fail("time order out of bounds"))
+            };
+            let end = offset.saturating_add(length);
+            let reader = if desc {
+                let upto = match range.hi.checked_add(1) {
+                    Some(t) => bytes(position(t)?)?,
+                    None => end,
+                };
+                Records::back(Arc::clone(&opened), offset, upto, buffer)
+            } else {
+                Records::new(
+                    Arc::clone(&opened),
+                    bytes(position(range.lo)?)?,
+                    end,
+                    buffer,
+                )
+            };
+            // Runs of one time are held up to the reader's buffer, and read
+            // again the other way past it.
+            let reverse = desc != ties_desc;
+            slots.push(TimeSlot {
+                seg: at,
+                first: seg.first,
+                packets: seg.packets(),
+                reader: TieReader::new(reader, reverse, time_key, buffer / TIME_BYTES),
+            });
+        }
+        let untimed = (!untimed.is_empty()).then(|| {
+            let mut scan = IdScan::new(untimed, b, ties_desc, true);
+            scan.untimed = Some(c);
+            scan
+        });
+        Ok(TimeScan {
+            clock: c,
+            desc,
+            ties_desc,
+            untimed,
+            slots,
+            heap: BinaryHeap::new(),
+            started: false,
+        })
+    }
     fn key(&self, ns: i64, id: i64) -> (i64, i64) {
         // `!` reverses the order of an i64 without overflow.
         match (self.desc, self.ties_desc) {
@@ -1450,7 +1930,7 @@ impl TimeScan {
             self.advance(slot, b)?;
             // The rest of the bounds need the packet record, and are left
             // to SQLite's own check.
-            if !b.id.holds(id) || !b.lane.holds(i64::from(lane)) {
+            if !b.id.holds(id) || !b.lanes.holds(&r.manifest, i64::from(lane)) {
                 continue;
             }
             let Some(s) = self.slots.get(slot) else {
@@ -1477,8 +1957,14 @@ enum PacketSource {
     Times(Box<TimeScan>),
 }
 
-/// Packet records read for lookups by id, kept for the next lookup: a
-/// join that looks packets up in id order reads each block once.
+/// Packet records read for lookups by id, the block last read kept for the
+/// next lookup: lookups in id order read each block once. At most
+/// [`BLOCK_MOST`] records (56 KB).
+#[derive(Default)]
+struct Blocks {
+    block: Option<Block>,
+}
+
 struct Block {
     seg: usize,
     first: i64,
@@ -1490,71 +1976,24 @@ struct Block {
 const BLOCK_FIRST: usize = 8;
 const BLOCK_MOST: usize = 1024;
 
-#[repr(C)]
-struct PacketsCursor {
-    /// SQLite's part; must come first.
-    base: sqlite3_vtab_cursor,
-    reading: Reading,
-    source: PacketSource,
-    bounds: Option<PacketBounds>,
-    row: Option<PacketRow>,
-    block: Option<Block>,
-    /// The plan's constraints as last decoded, and the text they came from:
-    /// a join looks packets up with the same plan once a row.
-    plan: Option<(String, Vec<(char, Op)>)>,
-}
-
-impl PacketsCursor {
-    fn step(&mut self) -> VResult<()> {
-        let Some(b) = self.bounds else {
-            self.row = None;
-            return Ok(());
-        };
-        // Rows that are only ids move on in place: a count of every packet
-        // costs a step of SQLite's and an addition here.
-        if let (PacketSource::Ids(scan), Some(row)) = (&mut self.source, &mut self.row)
-            && scan.step_in_place(row)
-        {
-            return self.reading.tick();
-        }
-        self.row = match &mut self.source {
-            PacketSource::Done => None,
-            PacketSource::Ids(scan) => scan.next(&mut self.reading, &b)?,
-            PacketSource::Times(scan) => scan.next(&mut self.reading, &b)?,
-        };
-        if self.row.is_none() {
-            self.source = PacketSource::Done;
-        }
-        Ok(())
-    }
-
-    fn record(&self) -> VResult<&PacketRecord> {
-        let row = self.row.as_ref().ok_or_else(|| fail("no current row"))?;
-        if let Some(p) = row.record.get() {
-            return Ok(p);
-        }
-        let opened = self.reading.open(row.seg)?;
-        let index = u64::try_from(row.id - opened.seg.first_packet())
-            .map_err(|_| fail("packet before its segment"))?;
-        let p = opened.seg.packet(index).map_err(|e| fail(e.to_string()))?;
-        Ok(row.record.get_or_init(|| p))
-    }
-
-    /// One packet by id, through the block kept from the lookup before.
-    fn lookup(&mut self, at: usize, id: i64) -> VResult<PacketRecord> {
-        let seg = self
-            .reading
+impl Blocks {
+    /// One packet by id, in the segment at `at` of the list.
+    fn get(&mut self, r: &Reading, at: usize, id: i64) -> VResult<PacketRecord> {
+        let seg = r
             .manifest
             .segs
             .get(at)
             .ok_or_else(|| fail("no such segment"))?;
         let (first, last) = (seg.first, seg.last);
+        if id < first || id > last {
+            return Err(fail("packet out of its segment"));
+        }
         let offset_in = |b: &Block| -> Option<usize> {
             let i = usize::try_from(id.checked_sub(b.first)?).ok()?;
             (b.seg == at && i < b.records).then_some(i)
         };
         if let Some(i) = self.block.as_ref().and_then(offset_in) {
-            return self.decode_block(i);
+            return self.decode(i);
         }
         // A lookup just past the block read before reads a larger one.
         let records = match &self.block {
@@ -1566,7 +2005,7 @@ impl PacketsCursor {
         let records = records
             .min(usize::try_from(last - id + 1).unwrap_or(1))
             .max(1);
-        let opened = self.reading.open(at)?;
+        let opened = r.open(at)?;
         let (offset, _) = opened
             .seg
             .section_bytes(KIND_PACKETS, Clock::Receive)
@@ -1588,10 +2027,10 @@ impl PacketsCursor {
             records,
             bytes,
         });
-        self.decode_block(0)
+        self.decode(0)
     }
 
-    fn decode_block(&self, i: usize) -> VResult<PacketRecord> {
+    fn decode(&self, i: usize) -> VResult<PacketRecord> {
         let b = self.block.as_ref().ok_or_else(|| fail("no block"))?;
         let at = i * PACKET_BYTES;
         let raw: &[u8; PACKET_BYTES] = b
@@ -1601,10 +2040,61 @@ impl PacketsCursor {
             .ok_or_else(|| fail("packet out of the block"))?;
         Ok(PacketRecord::decode(raw))
     }
+}
+
+#[repr(C)]
+struct PacketsCursor {
+    /// SQLite's part; must come first.
+    base: sqlite3_vtab_cursor,
+    reading: Reading,
+    source: PacketSource,
+    bounds: Option<PacketBounds>,
+    row: Option<PacketRow>,
+    blocks: Blocks,
+    /// The plan's constraints as last decoded, and the text they came from:
+    /// a join looks packets up with the same plan once a row.
+    plan: Option<(String, Vec<(char, Op)>)>,
+}
+
+impl PacketsCursor {
+    fn step(&mut self) -> VResult<()> {
+        let Some(b) = self.bounds.as_ref() else {
+            self.row = None;
+            return Ok(());
+        };
+        // Rows that are only ids move on in place: a count of every packet
+        // costs a step of SQLite's and an addition here.
+        if let (PacketSource::Ids(scan), Some(row)) = (&mut self.source, &mut self.row)
+            && scan.step_in_place(row)
+        {
+            return self.reading.tick();
+        }
+        self.row = match &mut self.source {
+            PacketSource::Done => None,
+            PacketSource::Ids(scan) => scan.next(&mut self.reading, b)?,
+            PacketSource::Times(scan) => scan.next(&mut self.reading, b)?,
+        };
+        if self.row.is_none() {
+            self.source = PacketSource::Done;
+        }
+        Ok(())
+    }
+
+    fn record(&self) -> VResult<&PacketRecord> {
+        let row = self.row.as_ref().ok_or_else(|| fail("no current row"))?;
+        if let Some(p) = row.record.get() {
+            return Ok(p);
+        }
+        let opened = self.reading.open(row.seg)?;
+        let index = u64::try_from(row.id - opened.seg.first_packet())
+            .map_err(|_| fail("packet before its segment"))?;
+        let p = opened.seg.packet(index).map_err(|e| fail(e.to_string()))?;
+        Ok(row.record.get_or_init(|| p))
+    }
 
     fn start(&mut self, access: Access, b: PacketBounds) -> VResult<()> {
         let m = Arc::clone(&self.reading.manifest);
-        self.bounds = Some(b);
+        self.bounds = Some(b.clone());
         self.source = PacketSource::Done;
         self.row = None;
         if b.empty() {
@@ -1615,98 +2105,31 @@ impl PacketsCursor {
             let id = b.id.lo;
             let Some(at) = m
                 .holding(id)
-                .filter(|&at| m.segs.get(at).is_some_and(|s| b.may_hold(s)))
+                .filter(|&at| m.segs.get(at).is_some_and(|s| b.may_hold(&m, s)))
             else {
                 return Ok(());
             };
-            let p = self.lookup(at, id)?;
-            if b.holds(&p) {
+            let p = self.blocks.get(&self.reading, at, id)?;
+            if b.holds(&m, &p) {
                 self.row = Some(PacketRow::with_record(id, at, p));
             }
             return Ok(());
         }
         let segs: Vec<usize> = (0..m.segs.len())
-            .filter(|&at| m.segs.get(at).is_some_and(|s| b.may_hold(s)))
+            .filter(|&at| m.segs.get(at).is_some_and(|s| b.may_hold(&m, s)))
             .collect();
         let Some(c) = access.clock else {
             self.source = PacketSource::Ids(IdScan::new(segs, &b, access.desc, access.records));
             return self.step();
         };
-        let which = if c == 0 {
-            Clock::Receive
-        } else {
-            Clock::Packet
-        };
-        let range = b.times.get(c).copied().unwrap_or_else(Range::all);
-        let mut untimed = Vec::new();
-        let mut slots = Vec::new();
-        let buffer = (MERGE_BUFFERS / segs.len().max(1)).clamp(4 << 10, SCAN_BUFFER);
-        for &at in &segs {
-            let Some(seg) = m.segs.get(at) else {
-                continue;
-            };
-            let opened = self.reading.open(at)?;
-            let timed = opened.seg.timed(which).map_err(|e| fail(e.to_string()))?;
-            if !range.bounded && timed < opened.seg.packets() {
-                untimed.push(at);
-            }
-            if timed == 0 {
-                continue;
-            }
-            let (offset, length) = opened
-                .seg
-                .section_bytes(KIND_TIME, which)
-                .map_err(|e| fail(e.to_string()))?;
-            let position = |t: i64| -> VResult<u64> {
-                opened
-                    .seg
-                    .time_position(which, t)
-                    .map_err(|e| fail(e.to_string()))
-            };
-            let bytes = |p: u64| {
-                p.checked_mul(TIME_BYTES as u64)
-                    .and_then(|b| b.checked_add(offset))
-                    .ok_or_else(|| fail("time order out of bounds"))
-            };
-            let end = offset.saturating_add(length);
-            let reader = if access.desc {
-                let upto = match range.hi.checked_add(1) {
-                    Some(t) => bytes(position(t)?)?,
-                    None => end,
-                };
-                Records::back(Arc::clone(&opened), offset, upto, buffer)
-            } else {
-                Records::new(
-                    Arc::clone(&opened),
-                    bytes(position(range.lo)?)?,
-                    end,
-                    buffer,
-                )
-            };
-            // Runs of one time are held up to the reader's buffer, and read
-            // again the other way past it.
-            let reverse = access.desc != access.ties_desc;
-            slots.push(TimeSlot {
-                seg: at,
-                first: seg.first,
-                packets: seg.packets(),
-                reader: TieReader::new(reader, reverse, time_key, buffer / TIME_BYTES),
-            });
-        }
-        let untimed = (!untimed.is_empty()).then(|| {
-            let mut scan = IdScan::new(untimed, &b, access.ties_desc, true);
-            scan.untimed = Some(c);
-            scan
-        });
-        self.source = PacketSource::Times(Box::new(TimeScan {
-            clock: c,
-            desc: access.desc,
-            ties_desc: access.ties_desc,
-            untimed,
-            slots,
-            heap: BinaryHeap::new(),
-            started: false,
-        }));
+        self.source = PacketSource::Times(Box::new(TimeScan::new(
+            &self.reading,
+            &segs,
+            &b,
+            c,
+            access.desc,
+            access.ties_desc,
+        )?));
         self.step()
     }
 }
@@ -1723,7 +2146,8 @@ unsafe impl VTabCursor for PacketsCursor {
                 self.plan = Some((text.to_string(), decode_plan(idx_str)));
             }
             let constraints = self.plan.as_ref().map_or(&[][..], |(_, p)| p.as_slice());
-            let b = PacketBounds::read(constraints, args);
+            let m = Arc::clone(&self.reading.manifest);
+            let b = PacketBounds::read(&m, constraints, args);
             self.start(Access::decode(plan), b)
         })
     }
@@ -1762,6 +2186,15 @@ unsafe impl VTabCursor for PacketsCursor {
                             ctx.set_result(if c == 0 { p.receive_ns } else { p.packet_ns })
                         }
                     }
+                }
+                P_RUN => ctx.set_result(self.reading.manifest.roots.get(&seg.run).map(|r| &**r)),
+                P_REL => ctx.set_result(&*seg.rel),
+                P_SOURCE => {
+                    let lane = match row.lane {
+                        Some(lane) => i64::from(lane),
+                        None => i64::from(self.record()?.lane),
+                    };
+                    ctx.set_result(self.reading.manifest.source(lane))
                 }
                 P_OFFSET => ctx.set_result(self.record()?.offset),
                 P_LENGTH => ctx.set_result(self.record()?.length),
@@ -1804,6 +2237,16 @@ const V_PACKET: c_int = 2;
 const V_FIELD: c_int = 3;
 const V_NUM: c_int = 4;
 const V_TEXT: c_int = 5;
+// Hidden: what `value_view` would otherwise join `runs`, `files`, `lanes`
+// and `packets` for. All but the run, file and index come from the value's
+// packet record.
+const V_RUN: c_int = 6;
+const V_REL: c_int = 7;
+const V_SOURCE: c_int = 8;
+const V_APID: c_int = 9;
+const V_IDX: c_int = 10;
+const V_RECEIVE_NS: c_int = 11;
+const V_PACKET_NS: c_int = 12;
 
 #[repr(C)]
 struct ValuesTab {
@@ -1833,7 +2276,10 @@ unsafe impl<'vtab> VTab<'vtab> for ValuesTab {
             Ok((
                 Cow::Borrowed(
                     c"CREATE TABLE x(packet_id INTEGER NOT NULL, file_id INTEGER NOT NULL,
-                      packet TEXT NOT NULL, field TEXT NOT NULL, num REAL, text TEXT)",
+                      packet TEXT NOT NULL, field TEXT NOT NULL, num REAL, text TEXT,
+                      pl_run TEXT HIDDEN, pl_file TEXT HIDDEN, pl_source TEXT HIDDEN,
+                      pl_apid INTEGER HIDDEN, pl_idx INTEGER HIDDEN,
+                      pl_receive_ns INTEGER HIDDEN, pl_packet_ns INTEGER HIDDEN)",
                 ),
                 ValuesTab {
                     base: sqlite3_vtab::default(),
@@ -1846,8 +2292,14 @@ unsafe impl<'vtab> VTab<'vtab> for ValuesTab {
     fn best_index(&self, info: &mut IndexInfo) -> VResult<bool> {
         guard(|| {
             self.shared.used.store(true, Ordering::Relaxed);
-            let stats = self.shared.stats();
+            let (manifest, _) = self.shared.snapshot();
+            let stats = manifest.as_ref().map_or_else(Stats::guess, |m| m.stats);
             let mut taken: Vec<Taken> = Vec::new();
+            // Constraints on the values' packets with a value known now
+            // narrow what is reckoned segment by segment; the others are
+            // reckoned by averages.
+            let mut known = PacketBounds::all();
+            let mut unknown: Vec<(char, Op)> = Vec::new();
             let constraints: Vec<(usize, c_int, Option<Op>, bool)> = info
                 .constraints()
                 .enumerate()
@@ -1861,36 +2313,80 @@ unsafe impl<'vtab> VTab<'vtab> for ValuesTab {
                     info.collation(i)
                         .is_ok_and(|c| c.eq_ignore_ascii_case("BINARY"))
                 };
+                let eq = op == Op::Eq;
                 let column = match column {
                     V_PACKET_ID => 'i',
-                    V_FILE if op == Op::Eq => 'f',
-                    V_PACKET if op == Op::Eq && binary() => 'k',
-                    V_FIELD if op == Op::Eq && binary() => 'd',
+                    V_FILE if eq => 'f',
+                    V_PACKET if eq && binary() => 'k',
+                    V_FIELD if eq && binary() => 'd',
                     V_NUM => 'n',
+                    V_RUN if eq && binary() => 'R',
+                    V_REL if eq && binary() => 'F',
+                    V_SOURCE if eq && binary() => 'S',
+                    V_APID if eq => 'a',
+                    V_RECEIVE_NS => 'r',
+                    V_PACKET_NS => 'p',
                     _ => continue,
                 };
                 taken.push((i, column, op));
+                if !matches!(column, 'k' | 'd' | 'n') {
+                    match (manifest.as_deref(), info.rhs_value(i)) {
+                        (Some(m), Ok(Some(v))) => known.narrow(m, column, op, v),
+                        _ => unknown.push((column, op)),
+                    }
+                }
             }
             let packets = stats.packets.max(1.0);
             let values = stats.values.max(1.0);
             let segments = stats.segments.max(1.0);
-            let (id_eq, id_sides) = sides(&taken, 'i');
-            let file_part = if sides(&taken, 'f').0 {
-                1.0 / segments
-            } else {
-                1.0
+            // The share of packets in the segments read, and of those whose
+            // values may match; values are reckoned to follow packets.
+            let (mut scan_part, mut out_part) = match manifest.as_deref() {
+                Some(m) => {
+                    let r = Reckoning::of(m, &known);
+                    (r.id_scan / packets, r.out / packets)
+                }
+                None => (1.0, 1.0),
             };
+            let mut id_eq = known.id.lo == known.id.hi;
+            for &(column, op) in &unknown {
+                match column {
+                    'i' if op == Op::Eq => id_eq = true,
+                    'i' => {
+                        scan_part *= 0.25;
+                        out_part *= 0.25;
+                    }
+                    'R' => {
+                        scan_part /= stats.runs;
+                        out_part /= stats.runs;
+                    }
+                    'F' | 'f' => {
+                        scan_part /= segments;
+                        out_part /= segments;
+                    }
+                    'S' => {
+                        scan_part /= stats.sources;
+                        out_part /= stats.sources;
+                    }
+                    'a' => out_part /= (stats.lanes / stats.sources).max(1.0),
+                    'r' | 'p' => out_part *= if op == Op::Eq { 1e-6 } else { 0.25 },
+                    _ => {}
+                }
+            }
             let (num_eq, num_sides) = sides(&taken, 'n');
+            // A value whose packet must be tested reads its record, from
+            // the block read for the packet before when in packet order.
+            let tested = taken.iter().any(|t| matches!(t.1, 'S' | 'a' | 'r' | 'p'));
             let scan = if id_eq {
                 // A binary search in a segment's values, then its few.
                 (values / segments).max(2.0).log2() + values / packets
             } else {
-                values * quarter(id_sides) * file_part
+                values * scan_part * if tested { 1.2 } else { 1.0 }
             };
             let out = (if id_eq {
                 values / packets
             } else {
-                values * quarter(id_sides) * file_part
+                values * out_part
             } * if sides(&taken, 'd').0 { 0.1 } else { 1.0 }
                 * if sides(&taken, 'k').0 { 0.01 } else { 1.0 }
                 * if num_eq { 0.01 } else { quarter(num_sides) })
@@ -1935,6 +2431,31 @@ unsafe impl<'vtab> VTab<'vtab> for ValuesTab {
                 info.set_order_by_consumed(true);
                 return Ok(true);
             }
+            // In order of a time clock of the values' packets, either way,
+            // then of packet id, either way: the packets in that order, each
+            // with its values.
+            let time_column = |c: c_int| c == V_RECEIVE_NS || c == V_PACKET_NS;
+            let by_time = match asked.as_slice() {
+                [(t, desc)] if time_column(*t) => Some((*t, *desc, *desc)),
+                [(t, desc), (V_PACKET_ID, ties)] if time_column(*t) => Some((*t, *desc, *ties)),
+                _ => None,
+            };
+            if let Some((t, desc, ties)) = by_time.filter(|_| !id_eq) {
+                let mut plan = PLAN_BY_TIME;
+                if t == V_PACKET_NS {
+                    plan |= PLAN_TIME_PACKET;
+                }
+                if desc {
+                    plan |= PLAN_TIME_DESC;
+                }
+                if ties {
+                    plan |= PLAN_TIME_TIES_DESC;
+                }
+                info.set_idx_num(plan);
+                info.set_estimated_cost(scan + 1.0);
+                info.set_order_by_consumed(true);
+                return Ok(true);
+            }
             // In packet order, and within a packet in the order kept; only
             // the packet id can be claimed.
             info.set_idx_num(0);
@@ -1951,6 +2472,8 @@ unsafe impl<'vtab> VTab<'vtab> for ValuesTab {
                 reading: Reading::start(&self.shared)?,
                 scan: None,
                 row: None,
+                bounds: None,
+                blocks: RefCell::new(Blocks::default()),
             })
         })
     }
@@ -2014,11 +2537,11 @@ impl NumRange {
     }
 }
 
-/// What a `field_values` plan is narrowed by.
+/// What a `field_values` plan is narrowed by: its packets (their ids,
+/// segments, lanes and times), and the values themselves.
 #[derive(Debug, Clone)]
 struct ValueBounds {
-    packet_id: Range,
-    file: Equal,
+    packets: PacketBounds,
     packet: Option<String>,
     field: Option<String>,
     num: NumRange,
@@ -2026,10 +2549,9 @@ struct ValueBounds {
 }
 
 impl ValueBounds {
-    fn read(plan: &[(char, Op)], args: &Filters<'_>) -> ValueBounds {
+    fn read(m: &Manifest, plan: &[(char, Op)], args: &Filters<'_>) -> ValueBounds {
         let mut b = ValueBounds {
-            packet_id: Range::all(),
-            file: Equal::default(),
+            packets: PacketBounds::all(),
             packet: None,
             field: None,
             num: NumRange {
@@ -2053,19 +2575,17 @@ impl ValueBounds {
         };
         for (&(column, op), v) in plan.iter().zip(args.iter()) {
             match column {
-                'i' => b.packet_id.narrow(op, v),
-                'f' => b.file.narrow(v),
                 'k' => text(&mut b.packet, &mut b.empty, v),
                 'd' => text(&mut b.field, &mut b.empty, v),
                 'n' => b.num.narrow(op, v),
-                _ => {}
+                other => b.packets.narrow(m, other, op, v),
             }
         }
         b
     }
 
     fn empty(&self) -> bool {
-        self.empty || self.packet_id.empty || self.file.empty || self.num.empty
+        self.empty || self.packets.empty() || self.num.empty
     }
 }
 
@@ -2103,6 +2623,8 @@ struct ValueRow {
     /// Only the place is known: everything else must be read from the
     /// record in the values section.
     unread: bool,
+    /// The value's packet record, once read.
+    packet: OnceCell<PacketRecord>,
 }
 
 /// A `field_values` plan for a count of every value: no column used and
@@ -2138,6 +2660,7 @@ impl Places {
                     },
                     text_unread: false,
                     unread: true,
+                    packet: OnceCell::new(),
                 }));
             }
             let Some(&at) = self.segs.get(self.next) else {
@@ -2199,7 +2722,7 @@ impl Picked {
     fn gather(r: &mut Reading, segs: &[usize], b: &ValueBounds) -> VResult<Option<Picked>> {
         // A range of packets (a join looking packets' values up, one
         // packet at a time) is quicker found in packet order.
-        if b.field.is_none() || !b.num.bounded || b.empty() || b.packet_id.bounded {
+        if b.field.is_none() || !b.num.bounded || b.empty() || b.packets.id.bounded {
             return Ok(None);
         }
         let mut ranges = Vec::new();
@@ -2251,7 +2774,7 @@ impl Picked {
                     return Err(fail("a kept value names no packet"));
                 }
                 let packet_id = first.saturating_add(i64::from(v.index));
-                if b.packet_id.holds(packet_id) && b.num.holds(Some(v.num)) {
+                if b.packets.id.holds(packet_id) && b.num.holds(Some(v.num)) {
                     rows.push(PickedRow {
                         seg: at,
                         position: v.position,
@@ -2283,6 +2806,7 @@ impl Picked {
             },
             text_unread: p.text,
             unread: false,
+            packet: OnceCell::new(),
         })
     }
 }
@@ -2425,7 +2949,7 @@ impl ByValue {
                 return Err(fail("a kept value names no packet"));
             }
             let id = s.first.saturating_add(i64::from(v.index));
-            if !self.bounds.packet_id.holds(id) {
+            if !self.bounds.packets.id.holds(id) {
                 continue;
             }
             let later = s.numbers == self.num_desc;
@@ -2465,9 +2989,209 @@ impl ByValue {
             },
             text_unread: v.text,
             unread: false,
+            packet: OnceCell::new(),
         };
         self.advance(r, slot)?;
         Ok(Some(row))
+    }
+}
+
+/// A `field_values` plan in order of a time clock of the values' packets
+/// (and then packet id), either way: the packets in that order, each with
+/// its values in the order kept.
+const PLAN_BY_TIME: c_int = 16;
+const PLAN_TIME_PACKET: c_int = 32;
+const PLAN_TIME_DESC: c_int = 64;
+const PLAN_TIME_TIES_DESC: c_int = 128;
+
+/// The kept values of one segment's packets taken in any order, through a
+/// window of records read around the last ones found: a packet near the
+/// one before in the section (as packets taken in time order mostly are)
+/// needs no new read, and one far from it a binary search and one read.
+/// At most `cap` records of 24 bytes.
+struct ValueWindow {
+    opened: Arc<Opened>,
+    offset: u64,
+    records: u64,
+    cap: u64,
+    /// The place of the first record held.
+    start: u64,
+    buf: Vec<u8>,
+}
+
+impl ValueWindow {
+    fn new(opened: Arc<Opened>, cap: u64) -> VResult<ValueWindow> {
+        let (offset, length) = opened
+            .seg
+            .section_bytes(KIND_VALUES, Clock::Receive)
+            .map_err(|e| fail(e.to_string()))?;
+        Ok(ValueWindow {
+            opened,
+            offset,
+            records: length / VALUE_BYTES as u64,
+            cap: cap.max(1),
+            start: 0,
+            buf: Vec::new(),
+        })
+    }
+
+    fn held(&self) -> u64 {
+        (self.buf.len() / VALUE_BYTES) as u64
+    }
+
+    fn record(&self, k: u64) -> VResult<&[u8]> {
+        let at = usize::try_from(k).map_err(|_| fail("value out of the window"))? * VALUE_BYTES;
+        self.buf
+            .get(at..at + VALUE_BYTES)
+            .ok_or_else(|| fail("value out of the window"))
+    }
+
+    fn index_at(&self, k: u64) -> VResult<u32> {
+        Ok(ValueRecord::index_of(self.record(k)?))
+    }
+
+    fn fill(&mut self, from: u64) -> VResult<()> {
+        let from = from.min(self.records);
+        let n = self.cap.min(self.records - from);
+        self.buf.resize(
+            usize::try_from(n).map_err(|_| fail("window too large"))? * VALUE_BYTES,
+            0,
+        );
+        let at = from
+            .checked_mul(VALUE_BYTES as u64)
+            .and_then(|b| b.checked_add(self.offset))
+            .ok_or_else(|| fail("kept values out of bounds"))?;
+        self.opened
+            .seg
+            .read_at(&mut self.buf, at)
+            .map_err(|e| fail(format!("reading a segment: {e}")))?;
+        self.start = from;
+        Ok(())
+    }
+
+    /// Whether the window tells where the values of `index` start: what
+    /// lies before it is of earlier packets, and it reaches that packet or
+    /// the end of the section.
+    fn covers(&self, index: u32) -> VResult<bool> {
+        let held = self.held();
+        if held == 0 {
+            return Ok(self.records == 0);
+        }
+        let low = self.start == 0 || self.index_at(0)? < index;
+        let high = self.index_at(held - 1)? >= index || self.start + held == self.records;
+        Ok(low && high)
+    }
+
+    /// The values of the packet at `index`, each with its place.
+    fn values_of(&mut self, index: u32, out: &mut Vec<(u64, ValueRecord)>) -> VResult<()> {
+        out.clear();
+        if !self.covers(index)? {
+            let at = self
+                .opened
+                .seg
+                .value_position(u64::from(index))
+                .map_err(|e| fail(e.to_string()))?;
+            // Around it, so that packets either side need no new read.
+            self.fill(at.saturating_sub(self.cap / 2))?;
+        }
+        let mut held = self.held();
+        let (mut lo, mut hi) = (0u64, held);
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            if self.index_at(mid)? < index {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        let mut k = lo;
+        loop {
+            while k < held {
+                let v = ValueRecord::decode(self.record(k)?);
+                if v.index != index {
+                    return Ok(());
+                }
+                out.push((self.start + k, v));
+                k += 1;
+            }
+            // The packet's values go on past the window.
+            let next = self.start + held;
+            if next >= self.records || held == 0 {
+                return Ok(());
+            }
+            self.fill(next)?;
+            held = self.held();
+            k = 0;
+        }
+    }
+}
+
+/// Kept values in order of a time clock of their packets and then packet
+/// id: the packets in that order, merged across segments, each with its
+/// values that match, in the order kept.
+struct ValuesByTime {
+    packets: TimeScan,
+    bounds: ValueBounds,
+    /// Each segment's window and the series that match, by number (all if
+    /// `None`), once met.
+    segs: HashMap<usize, (ValueWindow, Option<Vec<bool>>)>,
+    cap: u64,
+    pending: std::collections::VecDeque<ValueRow>,
+    found: Vec<(u64, ValueRecord)>,
+}
+
+impl ValuesByTime {
+    fn next(&mut self, r: &mut Reading) -> VResult<Option<ValueRow>> {
+        loop {
+            if let Some(v) = self.pending.pop_front() {
+                return Ok(Some(v));
+            }
+            let Some(p) = self.packets.next(r, &self.bounds.packets)? else {
+                return Ok(None);
+            };
+            let seg = r
+                .manifest
+                .segs
+                .get(p.seg)
+                .ok_or_else(|| fail("no such segment"))?;
+            let index =
+                u32::try_from(p.id - seg.first).map_err(|_| fail("packet out of its segment"))?;
+            let (window, series) = match self.segs.entry(p.seg) {
+                std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+                std::collections::hash_map::Entry::Vacant(e) => {
+                    let opened = r.open(p.seg)?;
+                    let b = &self.bounds;
+                    let series = if b.packet.is_some() || b.field.is_some() {
+                        Some(opened.matching(b.packet.as_deref(), b.field.as_deref())?)
+                    } else {
+                        None
+                    };
+                    e.insert((ValueWindow::new(opened, self.cap)?, series))
+                }
+            };
+            window.values_of(index, &mut self.found)?;
+            for &(position, v) in &self.found {
+                let wanted = series.as_ref().is_none_or(|ok| {
+                    usize::try_from(v.series)
+                        .ok()
+                        .and_then(|s| ok.get(s))
+                        .copied()
+                        .unwrap_or(false)
+                });
+                if !wanted || !self.bounds.num.holds(v.num) {
+                    continue;
+                }
+                self.pending.push_back(ValueRow {
+                    seg: p.seg,
+                    packet_id: p.id,
+                    position,
+                    value: v,
+                    text_unread: false,
+                    unread: false,
+                    packet: p.record.clone(),
+                });
+            }
+        }
     }
 }
 
@@ -2477,6 +3201,7 @@ enum ValueSource {
     Packets(ValueScan),
     Picked(Picked),
     ByValue(ByValue),
+    ByTime(Box<ValuesByTime>),
 }
 
 impl ValueScan {
@@ -2527,6 +3252,7 @@ impl ValueScan {
                 value: v,
                 text_unread: false,
                 unread: false,
+                packet: OnceCell::new(),
             }));
         }
     }
@@ -2537,7 +3263,10 @@ impl ValueScan {
         let Some(seg) = r.manifest.segs.get(at) else {
             return Ok(None);
         };
-        let (lo, hi) = (b.packet_id.lo.max(seg.first), b.packet_id.hi.min(seg.last));
+        let (lo, hi) = (
+            b.packets.id.lo.max(seg.first),
+            b.packets.id.hi.min(seg.last),
+        );
         if lo > hi {
             return Ok(None);
         }
@@ -2597,6 +3326,10 @@ struct ValuesCursor {
     reading: Reading,
     scan: Option<ValueSource>,
     row: Option<ValueRow>,
+    /// The plan's bounds, for the tests that need each value's packet.
+    bounds: Option<ValueBounds>,
+    /// The packet records of the values handed out.
+    blocks: RefCell<Blocks>,
 }
 
 impl ValuesCursor {
@@ -2606,17 +3339,59 @@ impl ValuesCursor {
         {
             return self.reading.tick();
         }
-        self.row = match &mut self.scan {
-            Some(ValueSource::Places(places)) => places.next(&mut self.reading)?,
-            Some(ValueSource::Packets(scan)) => scan.next(&mut self.reading)?,
-            Some(ValueSource::Picked(picked)) => picked.next(),
-            Some(ValueSource::ByValue(scan)) => scan.next(&mut self.reading)?,
-            None => None,
+        // Bounds on the packet's lane or times are tested here, on its
+        // record; a time order has tested all but the other clock's.
+        let tested = match (&self.scan, &self.bounds) {
+            (Some(ValueSource::ByTime(t)), Some(b)) => b
+                .packets
+                .times
+                .get(1 - t.packets.clock)
+                .is_some_and(|r| r.bounded),
+            (_, Some(b)) => b.packets.on_records(),
+            _ => false,
         };
+        loop {
+            self.row = match &mut self.scan {
+                Some(ValueSource::Places(places)) => places.next(&mut self.reading)?,
+                Some(ValueSource::Packets(scan)) => scan.next(&mut self.reading)?,
+                Some(ValueSource::Picked(picked)) => picked.next(),
+                Some(ValueSource::ByValue(scan)) => scan.next(&mut self.reading)?,
+                Some(ValueSource::ByTime(scan)) => scan.next(&mut self.reading)?,
+                None => None,
+            };
+            // In packet order the values of one packet, and the packets
+            // after it, come from one block.
+            if let (Some(row), Some(b)) = (&self.row, &self.bounds)
+                && tested
+            {
+                self.reading.tick()?;
+                let p = self
+                    .blocks
+                    .get_mut()
+                    .get(&self.reading, row.seg, row.packet_id)?;
+                if !b.packets.holds(&self.reading.manifest, &p) {
+                    continue;
+                }
+                let _ = row.packet.set(p);
+            }
+            break;
+        }
         if self.row.is_none() {
             self.scan = None;
         }
         Ok(())
+    }
+
+    /// The packet record of a value.
+    fn packet<'a>(&self, row: &'a ValueRow) -> VResult<&'a PacketRecord> {
+        if let Some(p) = row.packet.get() {
+            return Ok(p);
+        }
+        let p = self
+            .blocks
+            .borrow_mut()
+            .get(&self.reading, row.seg, row.packet_id)?;
+        Ok(row.packet.get_or_init(|| p))
     }
 }
 
@@ -2627,21 +3402,20 @@ impl ValuesCursor {
 unsafe impl VTabCursor for ValuesCursor {
     fn filter(&mut self, plan: c_int, idx_str: Option<&str>, args: &Filters<'_>) -> VResult<()> {
         guard(|| {
-            let b = ValueBounds::read(&decode_plan(idx_str), args);
             let m = Arc::clone(&self.reading.manifest);
+            let b = ValueBounds::read(&m, &decode_plan(idx_str), args);
+            let may_hold = |at: &usize| m.segs.get(*at).is_some_and(|s| b.packets.may_hold(&m, s));
             let segs: Vec<usize> = if b.empty() {
                 Vec::new()
-            } else if b.packet_id.lo == b.packet_id.hi {
-                m.holding(b.packet_id.lo).into_iter().collect()
-            } else {
-                (0..m.segs.len())
-                    .filter(|&at| {
-                        m.segs.get(at).is_some_and(|s| {
-                            b.packet_id.meets(s.first, s.last) && b.file.holds(s.file_id)
-                        })
-                    })
+            } else if b.packets.id.lo == b.packets.id.hi {
+                m.holding(b.packets.id.lo)
+                    .filter(may_hold)
+                    .into_iter()
                     .collect()
+            } else {
+                (0..m.segs.len()).filter(may_hold).collect()
             };
+            self.bounds = Some(b.clone());
             let r = &mut self.reading;
             self.scan = Some(if plan & PLAN_COUNT != 0 {
                 ValueSource::Places(Places {
@@ -2652,6 +3426,30 @@ unsafe impl VTabCursor for ValuesCursor {
             } else if plan & PLAN_BY_VALUE != 0 {
                 let (num_desc, id_desc) = (plan & PLAN_NUM_DESC != 0, plan & PLAN_ID_DESC != 0);
                 ValueSource::ByValue(ByValue::new(r, &segs, b, num_desc, id_desc)?)
+            } else if plan & PLAN_BY_TIME != 0 {
+                // Only the segments with a series that matches.
+                let mut with = Vec::with_capacity(segs.len());
+                for at in segs {
+                    let ok = r
+                        .open(at)?
+                        .matching(b.packet.as_deref(), b.field.as_deref())?;
+                    if ok.contains(&true) {
+                        with.push(at);
+                    }
+                }
+                let c = usize::from(plan & PLAN_TIME_PACKET != 0);
+                let (desc, ties) = (plan & PLAN_TIME_DESC != 0, plan & PLAN_TIME_TIES_DESC != 0);
+                let packets = TimeScan::new(r, &with, &b.packets, c, desc, ties)?;
+                // The windows share the merge's buffers.
+                let cap = (MERGE_BUFFERS / VALUE_BYTES / with.len().max(1)).clamp(64, 1024);
+                ValueSource::ByTime(Box::new(ValuesByTime {
+                    packets,
+                    bounds: b,
+                    segs: HashMap::new(),
+                    cap: cap as u64,
+                    pending: std::collections::VecDeque::new(),
+                    found: Vec::new(),
+                }))
             } else if let Some(picked) = Picked::gather(r, &segs, &b)? {
                 ValueSource::Picked(picked)
             } else {
@@ -2699,6 +3497,7 @@ unsafe impl VTabCursor for ValuesCursor {
                         value,
                         text_unread: false,
                         unread: false,
+                        packet: OnceCell::new(),
                     };
                     &read
                 }
@@ -2724,6 +3523,27 @@ unsafe impl VTabCursor for ValuesCursor {
                         .ok_or_else(|| fail("no such segment"))?;
                     ctx.set_result(seg.file_id)
                 }
+                V_RUN | V_REL => {
+                    let m = &self.reading.manifest;
+                    let seg = m.segs.get(row.seg).ok_or_else(|| fail("no such segment"))?;
+                    if i == V_RUN {
+                        ctx.set_result(m.roots.get(&seg.run).map(|r| &**r))
+                    } else {
+                        ctx.set_result(&*seg.rel)
+                    }
+                }
+                V_IDX => {
+                    let m = &self.reading.manifest;
+                    let seg = m.segs.get(row.seg).ok_or_else(|| fail("no such segment"))?;
+                    ctx.set_result(row.packet_id - seg.first)
+                }
+                V_SOURCE => {
+                    let lane = i64::from(self.packet(row)?.lane);
+                    ctx.set_result(self.reading.manifest.source(lane))
+                }
+                V_APID => ctx.set_result(self.packet(row)?.header.map(|h| i64::from(h.0))),
+                V_RECEIVE_NS => ctx.set_result(self.packet(row)?.receive_ns),
+                V_PACKET_NS => ctx.set_result(self.packet(row)?.packet_ns),
                 V_PACKET => ctx.set_result(name(0)?),
                 V_FIELD => ctx.set_result(name(1)?),
                 V_NUM => ctx.set_result(row.value.num),

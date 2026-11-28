@@ -825,19 +825,16 @@ fn the_query_builder_is_answered_without_sorting_or_scanning_per_row() {
     let steps = plan(&reader, "SELECT * FROM field_values ORDER BY num");
     assert!(steps.contains("TEMP B-TREE"), "{steps}");
 
-    // A value search by field and by value reads only the values, and
-    // finds each one's packet by id.
+    // A value search by field and by value reads only the values, each
+    // with its packet's columns: one table, nothing joined.
     for sql in [
         "SELECT * FROM value_view WHERE field = 'V' AND value > 3",
         "SELECT * FROM value_view WHERE value BETWEEN 3 AND 4",
     ] {
         let steps = plan(&reader, sql);
         let lines: Vec<&str> = steps.lines().collect();
-        assert!(lines[0].starts_with("SCAN v VIRTUAL TABLE"), "{steps}");
         assert!(
-            lines
-                .iter()
-                .any(|l| l.starts_with("SCAN p VIRTUAL TABLE") && l.ends_with(":i=")),
+            lines.len() == 1 && lines[0].starts_with("SCAN v VIRTUAL TABLE"),
             "{steps}"
         );
         assert!(
@@ -1084,4 +1081,327 @@ fn the_pages_reads_of_the_segment_files_stop_at_the_time_limit() {
         assert!(err.contains("time limit"), "{name}: {err}");
         assert!(!read(&in_time, from, to).unwrap().rows.is_empty(), "{name}");
     }
+}
+
+// ---- several runs ---------------------------------------------------------
+
+/// Runs of different sizes whose ids interleave: `a` and `b` as in
+/// [`stored`] (a file of `a` read again after `b`, so its ids come after
+/// `b`'s), then `c`, kept values an hour later than `a`'s, and `d`, a
+/// short demo run.
+fn several_runs() -> Scratch {
+    let s = stored();
+    s.write("c/packetlane.toml", KEPT_CONFIG.as_bytes());
+    let mut log = cosmos4_header(true, "kept", "bench");
+    for i in 0..2_500u32 {
+        let r = T0 + 3_600_000_000_000 + i64::from(i) * 1_000_000;
+        let apid = if i % 7 == 0 { 18 } else { 16 };
+        log.extend(kept_entry(apid, i, r, r - 5_000_000));
+    }
+    s.write("c/bench/hour.bin", &log);
+    s.ingest("c");
+    for file in demo_run(60) {
+        s.write(&format!("d/{}", file.rel), &file.bytes);
+    }
+    s.ingest("d");
+    s
+}
+
+/// The query builder's statements for one run: each view with the run
+/// alone, the run and each filter, and the run with a few filters at
+/// once, each with no sort and with each sort either way.
+fn builder_statements(run: &str) -> Vec<String> {
+    let run = format!("run = '{run}'");
+    let time = "receive_time > '2026-01-01T00:00:00.900'".to_string();
+    let shapes: [Shape; 2] = [
+        (
+            "{PV}",
+            &PACKET_COLS,
+            vec![
+                time.clone(),
+                "packet_time <= '2026-01-01T01:00:01'".into(),
+                "apid = 16".into(),
+                "source = 'bench'".into(),
+                "source = 'bench-b'".into(),
+                "file = 'bench/dense.bin'".into(),
+                like("file", "dense"),
+                "seq >= 1000".into(),
+                "label = 'UNIT HK'".into(),
+                "type = 'tm'".into(),
+                "idx < 30".into(),
+            ],
+            vec!["receive_time", "packet_time", "seq", "idx"],
+        ),
+        (
+            "{VV}",
+            &VALUE_COLS,
+            vec![
+                time,
+                "apid = 18".into(),
+                "source = 'bench'".into(),
+                "file = 'bench/hour.bin'".into(),
+                "field = 'V'".into(),
+                "value > 30000".into(),
+                "value <= -50".into(),
+                "packet = 'RARE'".into(),
+                like("text", "UN"),
+            ],
+            vec!["receive_time", "packet_time", "value", "field"],
+        ),
+    ];
+    let mut out = Vec::new();
+    for (view, cols, filters, sorts) in &shapes {
+        let mut sets: Vec<Vec<String>> = vec![vec![run.clone()]];
+        for f in filters {
+            sets.push(vec![run.clone(), f.clone()]);
+        }
+        sets.push(
+            std::iter::once(run.clone())
+                .chain(filters.iter().take(3).cloned())
+                .collect(),
+        );
+        for set in &sets {
+            out.push(builder(view, cols, set, None));
+            for s in sorts {
+                out.push(builder(view, cols, set, Some((s, false))));
+                out.push(builder(view, cols, set, Some((s, true))));
+            }
+        }
+    }
+    out
+}
+
+const RUNS: [&str; 4] = ["a", "b", "c", "d"];
+
+/// In a store of several runs, every statement the query builder writes
+/// for each run gives what the tables gave, in the same order; so do
+/// statements over the views and tables that the columns the tables carry
+/// for the views must not change.
+#[test]
+fn several_runs_give_what_the_tables_gave() {
+    let s = several_runs();
+    let reader = s.reader();
+    let mut statements = 0;
+    let mut rows = 0;
+    for run in RUNS {
+        for sql in builder_statements(&s.root(run)) {
+            rows += compare(&reader, &sql);
+            statements += 1;
+        }
+    }
+    assert!(
+        statements > 600 && rows > 20_000,
+        "{statements} statements, {rows} rows"
+    );
+    let a = s.root("a");
+    for sql in [
+        "SELECT * FROM {PV} ORDER BY receive_time DESC LIMIT 100".to_string(),
+        "SELECT * FROM {PV} ORDER BY receive_time LIMIT 100".into(),
+        "SELECT * FROM {PV} ORDER BY packet_time DESC LIMIT 300".into(),
+        format!("SELECT id, receive_time FROM {{PV}} WHERE run = '{a}' ORDER BY receive_time DESC"),
+        "SELECT * FROM {VV} ORDER BY receive_time DESC LIMIT 50".into(),
+        "SELECT COUNT(*) FROM {V} v JOIN {P} p ON p.id = v.packet_id WHERE p.receive_ns > 0".into(),
+        "SELECT COUNT(*) FROM {PV}".into(),
+        "SELECT COUNT(*) FROM {VV}".into(),
+        "SELECT run, source, file, COUNT(*) FROM {PV} GROUP BY 1, 2, 3 ORDER BY 1, 2, 3".into(),
+        "SELECT run, source, file, apid, COUNT(*) FROM {VV} GROUP BY 1, 2, 3, 4 ORDER BY 1, 2, 3, 4".into(),
+        format!("SELECT COUNT(*) FROM {{PV}} WHERE run <> '{a}'"),
+        "SELECT COUNT(*) FROM {PV} WHERE run = 'nowhere'".into(),
+        "SELECT COUNT(*) FROM {PV} WHERE source = 'nobody'".into(),
+        "SELECT COUNT(*) FROM {PV} WHERE run = 5".into(),
+        "SELECT COUNT(*) FROM {PV} WHERE source = NULL".into(),
+        "SELECT COUNT(*) FROM {PV} WHERE source = 'BENCH' COLLATE NOCASE".into(),
+        "SELECT COUNT(*) FROM {PV} WHERE file = 'bench/dense.bin' AND source = 'other'".into(),
+        "SELECT COUNT(*) FROM {PV} WHERE apid = 16 AND type = 'tc'".into(),
+        "SELECT COUNT(*) FROM {PV} WHERE apid = '16'".into(),
+        "SELECT COUNT(*) FROM {PV} WHERE apid IS NULL".into(),
+        "SELECT COUNT(*) FROM {PV} WHERE ptype = 1".into(),
+        // Times compared with numbers and patterns: the view's times
+        // have no affinity, so a number is never equal to one.
+        "SELECT COUNT(*) FROM {PV} WHERE receive_time > 2026".into(),
+        "SELECT COUNT(*) FROM {PV} WHERE receive_time < 3000".into(),
+        "SELECT COUNT(*) FROM {VV} WHERE packet_time >= 0".into(),
+        "SELECT COUNT(*) FROM {PV} WHERE receive_time LIKE '2026-01-01T00:00:01%'".into(),
+        "SELECT COUNT(*) FROM {PV} WHERE run = file".into(),
+        "SELECT COUNT(*) FROM {PV} WHERE run > 'a'".into(),
+        // Joins that name columns of both tables without saying which:
+        // the columns the tables carry for the views must not make them
+        // ambiguous, nor join them.
+        "SELECT COUNT(*) FROM {P} NATURAL JOIN files".into(),
+        "SELECT run_id, COUNT(*) FROM {P} p JOIN files f ON f.id = p.file_id GROUP BY 1 ORDER BY 1".into(),
+        "SELECT source, COUNT(*) FROM {P} p JOIN lanes l ON l.id = p.lane_id GROUP BY 1 ORDER BY 1".into(),
+        "SELECT rel, COUNT(*) FROM {V} v JOIN files f ON f.id = v.file_id GROUP BY 1 ORDER BY 1".into(),
+        "SELECT COUNT(*) FROM {V} v JOIN {P} p USING (file_id) WHERE p.id < 30".into(),
+        "SELECT COUNT(*) FROM {V} NATURAL JOIN {P} WHERE packet_id < 30 AND id < 40".into(),
+        "SELECT * FROM {P} WHERE id = 4000".into(),
+        "SELECT * FROM {V} WHERE packet_id = 4000".into(),
+    ] {
+        compare(&reader, &sql);
+    }
+}
+
+/// The plan step that reads a virtual table, if one.
+fn table_scans(steps: &str) -> Vec<&str> {
+    steps
+        .lines()
+        .filter(|l| l.contains("VIRTUAL TABLE"))
+        .collect()
+}
+
+/// In a store of several runs, every statement the query builder writes
+/// reads the table in the order asked for, nothing sorted afterwards
+/// (except for a sort by a column no table holds in order), and reads only
+/// the run asked for: the run is a constraint the table takes ("R=").
+#[test]
+fn several_runs_are_answered_from_the_run_alone_in_order() {
+    let s = several_runs();
+    let reader = s.reader();
+    for run in RUNS {
+        for sql in builder_statements(&s.root(run)) {
+            let steps = plan(&reader, &both(&sql).0);
+            let scans = table_scans(&steps);
+            assert!(
+                scans.first().is_some_and(|l| l.contains("R=")),
+                "{sql}\n{steps}"
+            );
+            // A sort only by a column no table holds in order: the
+            // sequence count, the index, a field, or a value of no
+            // field in particular.
+            let unsorted = ["order by seq", "order by idx", "order by field"]
+                .iter()
+                .any(|o| sql.contains(o))
+                || (sql.contains("order by value") && !sql.contains("field ="));
+            if !unsorted {
+                assert!(!steps.contains("TEMP B-TREE"), "{sql}\n{steps}");
+            }
+        }
+    }
+}
+
+/// The query builder's statements for one run read nothing of another
+/// run's segments: with every other run's segment files gone, they give
+/// what they gave before.
+#[test]
+fn several_runs_read_only_the_run_asked_for() {
+    let s = several_runs();
+    let folder = s.db().with_file_name("store.db.seg");
+    let reader = s.reader();
+    for run in RUNS {
+        let root = s.root(run);
+        let statements = builder_statements(&root);
+        let before: Vec<Table> = statements
+            .iter()
+            .map(|sql| reader.query_user(&both(sql).0, 1000).unwrap())
+            .collect();
+        let others: Vec<String> = reader
+            .query_user(
+                &format!(
+                    "SELECT s.name FROM segments s JOIN files f ON f.id = s.file_id
+                     JOIN runs r ON r.id = f.run_id WHERE r.root <> '{root}'"
+                ),
+                1000,
+            )
+            .unwrap()
+            .rows
+            .iter()
+            .map(|r| r[0].text().unwrap().to_string())
+            .collect();
+        assert!(!others.is_empty());
+        let hidden = folder.with_file_name("hidden");
+        fs::create_dir_all(&hidden).unwrap();
+        for name in &others {
+            fs::rename(folder.join(name), hidden.join(name)).unwrap();
+        }
+        for (sql, want) in statements.iter().zip(&before) {
+            let got = reader
+                .query_user(&both(sql).0, 1000)
+                .unwrap_or_else(|e| panic!("{e}\n{sql}"));
+            assert_eq!(&got, want, "{sql}");
+        }
+        // Without the run, they are missed.
+        assert!(
+            reader
+                .query_user("SELECT COUNT(*) FROM packet_view", 1)
+                .is_err()
+        );
+        for name in &others {
+            fs::rename(hidden.join(name), folder.join(name)).unwrap();
+        }
+    }
+}
+
+/// A store last written by a build whose views joined `runs`, `files`,
+/// `lanes` and `packets`: a connection that cannot write it shadows those
+/// views with this build's, so the run reaches the table, and the rows are
+/// the same.
+#[test]
+fn views_of_an_earlier_build_are_shadowed_when_reading() {
+    let s = several_runs();
+    let run = format!("run = '{}'", s.root("c"));
+    let sql = builder(
+        "packet_view",
+        &PACKET_COLS,
+        std::slice::from_ref(&run),
+        None,
+    );
+    let values = builder("value_view", &VALUE_COLS, std::slice::from_ref(&run), None);
+    let want = (
+        s.reader().query_user(&sql, 1000).unwrap(),
+        s.reader().query_user(&values, 1000).unwrap(),
+    );
+    assert!(
+        s.reader()
+            .query_user("SELECT COUNT(*) FROM sqlite_temp_master", 1)
+            .unwrap()
+            .rows[0][0]
+            == Cell::Int(0)
+    );
+    {
+        let conn = rusqlite::Connection::open(s.db()).unwrap();
+        for (name, oracle) in [
+            ("packet_view", "oracle_packet_view"),
+            ("value_view", "oracle_value_view"),
+        ] {
+            let old: String = conn
+                .query_row(
+                    "SELECT sql FROM sqlite_master WHERE name = ?",
+                    [oracle],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            let old = old
+                .replace(oracle, name)
+                .replace("oracle_field_values", "field_values")
+                .replace("oracle_packets", "packets");
+            conn.execute_batch(&format!("DROP VIEW {name}; {old}"))
+                .unwrap();
+        }
+    }
+    let reader = s.reader();
+    let temp = reader
+        .query_user("SELECT name FROM sqlite_temp_master ORDER BY name", 10)
+        .unwrap();
+    assert_eq!(
+        temp.rows,
+        vec![
+            vec![Cell::Text("packet_view".into())],
+            vec![Cell::Text("value_view".into())]
+        ]
+    );
+    assert!(
+        plan(&reader, &sql).contains("R="),
+        "{}",
+        plan(&reader, &sql)
+    );
+    assert_eq!(reader.query_user(&sql, 1000).unwrap(), want.0);
+    assert_eq!(reader.query_user(&values, 1000).unwrap(), want.1);
+    // Opened for writing, the store takes this build's views again.
+    drop(Store::open(&s.db()).unwrap());
+    assert!(
+        s.reader()
+            .query_user("SELECT COUNT(*) FROM sqlite_temp_master", 1)
+            .unwrap()
+            .rows[0][0]
+            == Cell::Int(0)
+    );
 }

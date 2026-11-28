@@ -198,6 +198,30 @@ fn run_query(conn: &Connection, q: &Query, limit: usize) -> Result<Table> {
     collect(&mut stmt, &q.params, limit)
 }
 
+/// On a connection that cannot write the store: each view over `packets`
+/// and `field_values` that the store holds in another form than this
+/// build's (it was last written by an earlier build) is shadowed by a
+/// temporary view of this build's form, whose name wins over the store's
+/// own. The rows are the same either way; this build's form lets the
+/// tables see the constraints and order a query puts on the view. Made
+/// before the connection is made read-only.
+fn shadow_old_views(conn: &Connection) -> Result<()> {
+    for (name, view) in sql::VIEWS {
+        let stored: Option<String> = conn
+            .query_row(
+                "SELECT sql FROM sqlite_master WHERE type = 'view' AND name = ?",
+                [name],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if stored.is_some_and(|s| s != view) {
+            let temp = view.replacen("CREATE VIEW", "CREATE TEMP VIEW", 1);
+            conn.execute_batch(&temp)?;
+        }
+    }
+    Ok(())
+}
+
 /// Refuses a store made by a build with another schema: its tables, or its
 /// segments, are not the ones this build reads. A file with no schema yet
 /// (version 0) is a new store.
@@ -229,6 +253,10 @@ impl Store {
         let shared = vtab::Shared::new(segments.clone());
         vtab::register(&conn, &shared)?;
         conn.execute_batch(sql::SCHEMA)?;
+        for (name, view) in sql::VIEWS {
+            conn.execute_batch(&format!("DROP VIEW IF EXISTS {name};"))?;
+            conn.execute_batch(view)?;
+        }
         conn.pragma_update(None, "user_version", sql::SCHEMA_VERSION)?;
         fs::create_dir_all(&segments)?;
         remove_orphans(&conn, &segments)?;
@@ -266,19 +294,20 @@ impl Store {
             path,
             OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
         )?;
-        conn.pragma_update(None, "query_only", true)?;
-        conn.set_limit(Limit::SQLITE_LIMIT_ATTACHED, 0)?;
-        // No single value larger than this can be made or read here.
-        conn.set_limit(Limit::SQLITE_LIMIT_LENGTH, MAX_VALUE_BYTES)?;
         check_schema(&conn, path)?;
         let deadline = Instant::now() + budget;
-        conn.progress_handler(10_000, Some(move || Instant::now() > deadline))?;
         let segments = segment::folder_for(path);
         // The progress handler does not run inside a long read of the
         // segment files; the tables look at the clock themselves.
         let shared = vtab::Shared::new(segments.clone());
         shared.set_deadline(deadline);
         vtab::register(&conn, &shared)?;
+        shadow_old_views(&conn)?;
+        conn.pragma_update(None, "query_only", true)?;
+        conn.set_limit(Limit::SQLITE_LIMIT_ATTACHED, 0)?;
+        // No single value larger than this can be made or read here.
+        conn.set_limit(Limit::SQLITE_LIMIT_LENGTH, MAX_VALUE_BYTES)?;
+        conn.progress_handler(10_000, Some(move || Instant::now() > deadline))?;
         Ok(Store {
             conn,
             segments,
